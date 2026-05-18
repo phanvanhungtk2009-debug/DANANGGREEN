@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: danang-green
+    env: node
+    plan: free
+    buildCommand: npm install --ignore-scripts && node_modules/.bin/vite build
+    startCommand: NODE_ENV=production node_modules/.bin/tsx server.ts
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PORT
+        value: 10000
