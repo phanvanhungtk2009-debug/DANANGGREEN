@@ -1,89 +1,28 @@
-# 🌿 DA NANG GREEN — Giám sát Môi trường bằng AI
+# Da Nang Green
 
-Nền tảng giám sát môi trường hợp nhất cho Đà Nẵng và Quảng Nam. Người dân chụp ảnh sự cố → AI phân tích tự động → chính quyền xử lý.
+Nền tảng cộng đồng báo cáo sự cố môi trường, định vị trên bản đồ và theo dõi trạng thái xử lý.
 
----
+## Trạng thái mã nguồn
 
-## 🚀 Chạy local (5 phút)
+Bản triển khai dùng mã của chính DANANGGREEN. Các màn hình và dịch vụ còn thiếu đã được viết lại từ luồng hiện có. Giao diện gửi báo cáo, hiển thị điểm ghim, lưu bản nháp, đăng nhập và trợ lý chat được đưa vào bản dựng Vite.
 
-### Bước 1 — Cài đặt
-```bash
-npm install --ignore-scripts
-```
+## Kiểm tra cục bộ
 
-### Bước 2 — Tạo file `.env.local`
-```bash
-cp .env.local.example .env.local
-```
-Điền `GEMINI_API_KEY` vào file (lấy miễn phí tại https://aistudio.google.com/apikey)
+Dùng Node.js 24 và npm. Chạy `npm ci` rồi `npm test`. Bài kiểm tra API dùng SQLite tạm, không truy cập cơ sở dữ liệu thật. Chạy `npm run lint`, `npm run build` và `npm run dev`.
 
-### Bước 3 — Chạy
-Mở **2 terminal**:
+Sao chép `.env.example` thành `.env.local`. Dùng `JWT_SECRET` ngẫu nhiên tối thiểu 32 ký tự. Cấu hình `SUPABASE_URL` và `SUPABASE_SECRET_KEY` cùng nhau để dùng Supabase. Khi không có cả hai, máy chủ chạy độc lập sử dụng SQLite cục bộ. Vercel yêu cầu Supabase cho các API dữ liệu. Phiên JWT cũ cần đăng nhập lại sau khi nâng cấp.
 
-**Terminal 1 — Backend:**
-```bash
-npm run dev:server
-```
+Tài khoản tạo qua API công khai luôn có vai trò công dân. Cấp vai trò quản trị từ quy trình quản lý dữ liệu đáng tin cậy và kiểm tra lại tài khoản demo cũ trước khi phát hành. Tài khoản cấp phường cần mô hình phân quyền đến phường trước khi được cấp chức năng đổi trạng thái.
 
-**Terminal 2 — Frontend:**
-```bash
-npm run dev:client
-```
+## Checklist GitHub → Vercel
 
-Truy cập: **http://localhost:5173**
+- [ ] Xác nhận `npm ci`, `npm test`, `npm run lint` và `npm run build` đều đạt.
+- [ ] Tạo cơ sở dữ liệu Preview riêng. Sao lưu trước khi chạy `supabase_schema.sql` trên database hiện có. SQL cập nhật tên cột, gỡ các policy công khai cũ và dùng Data API từ backend. Kiểm tra quyền thực tế trên Preview trước khi áp dụng cho Production.
+- [ ] Trong Vercel, chọn **Add New → Project**, nhập repo GitHub `phanvanhungtk2009-debug/DANANGGREEN`. Dùng Root Directory ở gốc repo, Framework Preset **Vite**, Node.js **24.x**, Install Command `npm ci`, Build Command `npm run lint && npm run build`, Output Directory `dist`.
+- [ ] Đặt `JWT_SECRET`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY` cho từng môi trường. `EXTERNAL_MODEL_API_URL` và `EXTERNAL_MODEL_API_KEY` chỉ cần khi dùng mô hình ngoài. Cấu hình một trong hai khóa `OPENAI_API_KEY` hoặc `GEMINI_API_KEY` khi cần bật trợ lý chat. Các biến Firebase Web có tiền tố `VITE_` được đóng gói vào frontend.
+- [ ] Kiểm tra tải trang, `GET /api/health`, HTTP 404 của API, đăng nhập, quyền cập nhật báo cáo và luồng ảnh → báo cáo → điểm ghim trên Preview. Kiểm tra API khi mất Supabase và khi tải tệp vượt giới hạn.
+- [ ] Kiểm tra **Settings → Environments → Production → Branch Tracking** là `main`. Bật bảo vệ nhánh và yêu cầu kiểm tra đạt trước khi merge. Tích hợp Git của Vercel sẽ tạo Production Deployment cho cập nhật vào `main`. Kiểm tra thông tin build và smoke test lại trước khi thông báo phát hành.
 
----
+## Cấu hình vận hành
 
-## 🔑 Tài khoản mặc định
-
-| Email | Mật khẩu | Vai trò |
-|---|---|---|
-| admin@dananggreen.vn | 123456 | Quản trị viên |
-| quanly@dananggreen.vn | 123456 | Quản lý phòng ban |
-| nguoidan1@gmail.com | 123456 | Công dân |
-
----
-
-## 🌐 Deploy lên Render (miễn phí)
-
-1. Đẩy code lên GitHub
-2. Vào https://render.com → **New Web Service** → chọn repo
-3. Render tự đọc `render.yaml` và cấu hình tự động
-4. Thêm biến môi trường `GEMINI_API_KEY` trong Dashboard
-5. Deploy! ✅
-
----
-
-## ⚙️ Biến môi trường
-
-| Biến | Bắt buộc | Mô tả |
-|---|---|---|
-| `GEMINI_API_KEY` | ✅ | Google Gemini AI key |
-| `JWT_SECRET` | ✅ (tự tạo) | Khóa bí mật JWT |
-| `PORT` | ❌ | Cổng server (mặc định 3000) |
-| `VITE_SUPABASE_URL` | ❌ | URL Supabase (cloud DB) |
-| `VITE_SUPABASE_ANON_KEY` | ❌ | Anon key Supabase |
-
----
-
-## 📁 Cấu trúc dự án
-
-```
-├── App.tsx              # Root component, routing
-├── server.ts            # Express API + WebSocket
-├── database.ts          # SQLite schema & seed
-├── firebase.ts          # Firebase config (tùy chọn)
-├── components/          # React UI components
-├── services/            # Gemini AI, Supabase, Offline
-├── types.ts             # TypeScript types
-├── vite.config.ts       # Vite config + proxy
-├── render.yaml          # Render deployment config
-└── supabase_schema.sql  # Cloud DB schema
-```
-
----
-
-## 🗄️ Database
-
-- **Local:** SQLite tự động tạo `danang_green.db`
-- **Cloud:** Supabase — chạy `supabase_schema.sql` trong SQL Editor
+Frontend dùng polling 30 giây ở tab đang mở. Tệp đính kèm dạng Base64 hiện vẫn thuộc luồng cũ. Cần chuyển sang object storage và thêm phân trang trước khi mở rộng sử dụng. `api/[...path].ts` là entry point Function và `server.ts` vẫn có thể chạy độc lập khi phát triển.

@@ -5,3 +5,9 @@ danang_green.db
 .env
 *.log
 .DS_Store
+.env.*
+!.env.example
+!.env.local.example
+.vercel/
+*.db-shm
+*.db-wal

@@ -1,17 +1,21 @@
 import Database from 'better-sqlite3';
-import bcrypt from 'bcryptjs';
-import path from 'path';
-import os from 'os';
 
-// Determine database path. On Vercel, the root is read-only, so we must use /tmp
-const isVercel = process.env.VERCEL === '1' || process.env.VERCEL_ENV;
-const dbPath = isVercel ? path.join(os.tmpdir(), 'danang_green.db') : 'danang_green.db';
+let localDb: Database.Database | undefined;
 
-console.log(`[DB] Using database path: ${dbPath}`);
-const db = new Database(dbPath);
-console.log('[DB] Database connection established.');
+export function getDb() {
+  if (process.env.VERCEL || process.env.SUPABASE_URL) {
+    throw new Error('SQLite is available only in standalone local mode.');
+  }
+  return localDb ??= new Database('danang_green.db');
+}
+
+export function closeLocalDb() {
+  localDb?.close();
+  localDb = undefined;
+}
 
 export const initDb = () => {
+  const db = getDb();
   // Users table
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -100,46 +104,4 @@ export const initDb = () => {
     )
   `);
 
-  // Seed users if empty
-  const stmt = db.prepare('SELECT count(*) as count FROM users');
-  const result = stmt.get() as { count: number };
-  
-  if (result.count === 0) {
-    const insert = db.prepare('INSERT INTO users (username, password, role, area, organizationName) VALUES (?, ?, ?, ?, ?)');
-    const hashedPassword = bcrypt.hashSync('123456', 10);
-    
-    // Requested Official Accounts
-    insert.run('admin@dananggreen.vn', hashedPassword, 'admin', 'All', 'Quản trị hệ thống');
-    insert.run('quanly@dananggreen.vn', hashedPassword, 'department_manager', 'Hải Châu', 'Ban Quản lý Môi trường');
-    insert.run('nguoidan1@gmail.com', hashedPassword, 'citizen', 'Hải Châu', 'Người dân');
-    insert.run('nguoidan2@gmail.com', hashedPassword, 'citizen', 'Thanh Khê', 'Người dân');
-
-    // Legacy/Default Accounts
-    insert.run('admin', hashedPassword, 'admin', 'All', 'Quản trị viên');
-    insert.run('quantrivien', hashedPassword, 'admin', 'All', 'Quản trị viên');
-    insert.run('quản trị viên', hashedPassword, 'admin', 'All', 'Quản trị viên');
-    console.log('Database seeded with initial users.');
-  } else {
-    // Ensure the new requested accounts exist even if DB already has data
-    const checkUser = db.prepare('SELECT count(*) as count FROM users WHERE username = ?');
-    const insert = db.prepare('INSERT INTO users (username, password, role, area, organizationName) VALUES (?, ?, ?, ?, ?)');
-    const hashedPassword = bcrypt.hashSync('123456', 10);
-
-    const newUsers = [
-      { u: 'admin@dananggreen.vn', r: 'admin', a: 'All', o: 'Quản trị hệ thống' },
-      { u: 'quanly@dananggreen.vn', r: 'department_manager', a: 'Hải Châu', o: 'Ban Quản lý Môi trường' },
-      { u: 'nguoidan1@gmail.com', r: 'citizen', a: 'Hải Châu', o: 'Người dân' },
-      { u: 'nguoidan2@gmail.com', r: 'citizen', a: 'Thanh Khê', o: 'Người dân' }
-    ];
-
-    newUsers.forEach(user => {
-      const exists = checkUser.get(user.u) as { count: number };
-      if (exists.count === 0) {
-        insert.run(user.u, hashedPassword, user.r, user.a, user.o);
-        console.log(`Added requested account: ${user.u}`);
-      }
-    });
-  }
 };
-
-export default db;
