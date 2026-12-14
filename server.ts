@@ -7,6 +7,7 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { getDb, initDb } from './database';
 import { supabase } from './services/supabaseClient';
+import { answerEnvironmentQuestion, assistantConfigured } from './services/assistantServer';
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
 const JWT_SECRET = process.env.JWT_SECRET?.trim();
@@ -133,7 +134,7 @@ async function startServer() {
   });
   app.use('/api', express.json({ limit: '4mb' }));
   app.use('/api', (req, res, next) => {
-    if (isVercel && !supabase && req.path !== '/health') {
+    if (isVercel && !supabase && !['/health', '/assistant'].includes(req.path)) {
       return res.status(503).json({ message: 'Chưa cấu hình Supabase cho máy chủ.' });
     }
     next();
@@ -229,6 +230,17 @@ async function startServer() {
 
   // --- API Routes ---
   
+  app.post('/api/assistant', limitRequests(12), async (req, res) => {
+    const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+    if (!question || question.length > 1000) return res.status(400).json({ message: 'Nhập câu hỏi tối đa 1.000 ký tự.' });
+    if (!assistantConfigured()) return res.status(503).json({ message: 'Trợ lý AI chưa được cấu hình trên máy chủ.' });
+    try {
+      res.json({ text: await answerEnvironmentQuestion(question) });
+    } catch {
+      res.status(502).json({ message: 'Nhà cung cấp AI tạm thời không khả dụng.' });
+    }
+  });
+
   // Supabase Reset Backoff
   app.post('/api/supabase/reset-backoff', requireSession, requireStaff, requireAdministrator, (_req, res) => {
     supabaseBackoffUntil = 0;

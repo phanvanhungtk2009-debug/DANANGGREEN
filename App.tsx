@@ -3,29 +3,14 @@ import React, { useState, useCallback, useEffect, useRef } from 'react';
 import * as L from 'leaflet';
 import { askAIAboutEnvironment } from './services/geminiService';
 import { saveOfflineReport, getOfflineReports, deleteOfflineReport, compressImage } from './services/offlineService';
-import { findNearestAuthority } from './services/locationUtils';
-import { EnvironmentalReport, AIAnalysis, ReportStatus, ChatMessage, ToastMessage, EducationalTopic, EnvironmentalPOI, EnvironmentalNotification } from './types';
-import MainMapView from './components/MainMapView';
+import type { EnvironmentalReport, AIAnalysis, ReportStatus, ChatMessage, ToastMessage, EducationalTopic, EnvironmentalPOI, EnvironmentalNotification } from './types';
+import MapView from './components/MapView';
 import ReportForm from './components/ReportForm';
-import ReportDetailModal from './components/ReportDetailModal';
-import HomeView from './components/HomeView';
-import ThankYouView from './components/ThankYouView';
-import FloatingAIAssistant from './components/FloatingAIAssistant';
-import ToastContainer from './components/ToastContainer';
-import { LogoIcon } from './components/icons/LogoIcon';
-import { TrophyIcon } from './components/icons/TrophyIcon';
-import EducationDetailModal from './components/EducationDetailModal';
-import EnvironmentalMapView from './components/EnvironmentalMapView';
-import SOSView from './components/SOSView';
-import OfflineReportsModal from './components/OfflineReportsModal';
-import LoginView from './components/LoginView';
-import DashboardView from './components/DashboardView';
-import BottomNav from './components/BottomNav';
-import NotificationCenter from './components/NotificationCenter';
-import OrderForm from './components/OrderForm';
-import { CloudIcon } from './components/icons/CloudIcon';
-
-
+import {
+  BottomNav, DashboardView, EducationDetailModal, FloatingAIAssistant, HomeView,
+  LoginView, NotificationCenter, OfflineReportsModal, OrderForm, ReportDetailModal,
+  SOSView, ThankYouView, ToastContainer, type SessionUser,
+} from './components/CommunityViews';
 
 // Dữ liệu các điểm môi trường quan trọng (POIs)
 const environmentalPOIs: EnvironmentalPOI[] = [
@@ -104,7 +89,7 @@ const App: React.FC = () => {
   });
   
   // Auth State
-  const [user, setUser] = useState<any>(null);
+  const [user, setUser] = useState<SessionUser | null>(null);
 
   // Notifications State
   const [notifications, setNotifications] = useState<EnvironmentalNotification[]>([]);
@@ -123,7 +108,7 @@ const App: React.FC = () => {
   ]);
   const [isChatLoading, setIsChatLoading] = useState<boolean>(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
-  const [userLocation, setUserLocation] = useState<{ latitude: number; longitude: number } | null>(null);
+  const [dataState, setDataState] = useState<'loading' | 'ready' | 'error'>('loading');
   
   // Offline Mode State
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
@@ -174,7 +159,7 @@ const App: React.FC = () => {
 
   // Fetch reports from API
   const fetchReports = async (retries = 3) => {
-    if (!isOnline) return;
+    if (!navigator.onLine) { setDataState('error'); return; }
     try {
       console.log("Fetching reports from /api/reports...");
       const response = await fetch('/api/reports');
@@ -192,15 +177,18 @@ const App: React.FC = () => {
             timestamp: new Date(report.timestamp)
           }));
           setReports(parsedData);
+          setDataState('ready');
         } catch (parseError) {
           console.error("Failed to parse reports JSON. Response text starts with:", text.substring(0, 100));
           throw parseError;
         }
-      } else if (retries > 0) {
-        console.warn(`Fetch reports failed with status ${response.status}. Retrying...`);
+      } else {
+        setDataState('error');
+        if (!retries || response.status === 503) return;
         setTimeout(() => fetchReports(retries - 1), 2000);
       }
     } catch (error) {
+      setDataState('error');
       console.error("Failed to fetch reports:", error);
       if (retries > 0) {
         console.warn(`Fetch reports threw error. Retrying in 2s... (${retries} left)`);
@@ -240,31 +228,6 @@ const App: React.FC = () => {
     // Initial check for pending reports
     updatePendingReportsCount();
 
-    // Fetch approximate location via IP immediately on load (No permission needed)
-    const fetchApproximateLocation = async () => {
-      try {
-        // Only fetch if we don't have a precise location yet
-        if (!userLocation) {
-            const response = await fetch('https://ipapi.co/json/');
-            if (response.ok) {
-                const data = await response.json();
-                if (data.latitude && data.longitude) {
-                    // Check if the location is within reasonable bounds of Vietnam to avoid VPN weirdness
-                    if (data.latitude > 8 && data.latitude < 24 && data.longitude > 102 && data.longitude < 110) {
-                        setUserLocation(current => current ?? { latitude: data.latitude, longitude: data.longitude });
-                        // Don't show toast for IP location to keep it subtle, 
-                        // or maybe a small info toast: "Đang hiển thị khu vực của bạn (theo IP)"
-                    }
-                }
-            }
-        }
-      } catch (error) {
-        console.warn("Could not fetch IP location:", error);
-      }
-    };
-    
-    fetchApproximateLocation();
-
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
@@ -277,7 +240,7 @@ const App: React.FC = () => {
       if (navigator.onLine && reports.length > 0) {
         syncOfflineReports();
       }
-    });
+    }).catch(() => setPendingReportsCount(0));
   };
 
   const isSyncingOfflineReports = useRef(false);
@@ -336,56 +299,6 @@ const App: React.FC = () => {
     }
   }, []);
 
-  // Effect để theo dõi vị trí của người dùng liên tục với độ chính xác cao
-  useEffect(() => {
-    if (!navigator.geolocation) {
-      console.error("Trình duyệt không hỗ trợ định vị");
-      return;
-    }
-
-    const watchId = navigator.geolocation.watchPosition(
-      (position) => {
-        const { latitude, longitude } = position.coords;
-
-        
-        setUserLocation({ latitude, longitude });
-        
-        // Cập nhật tâm bản đồ nếu chưa có vị trí hoặc độ chính xác tốt
-        setMapViewState(prev => {
-          // Nếu chưa có tâm bản đồ thực sự (đang ở mặc định), thì cập nhật
-          if (prev.center[0] === 15.85 && prev.center[1] === 108.3) {
-            return { ...prev, center: [latitude, longitude] };
-          }
-          return prev;
-        });
-      },
-      (error) => {
-        let errorMsg = "";
-        switch(error.code) {
-          case error.PERMISSION_DENIED:
-            errorMsg = "Người dùng từ chối cấp quyền định vị.";
-            break;
-          case error.POSITION_UNAVAILABLE:
-            errorMsg = "Thông tin vị trí không khả dụng.";
-            break;
-          case error.TIMEOUT:
-            errorMsg = "Hết thời gian chờ lấy vị trí.";
-            break;
-          default:
-            errorMsg = "Lỗi định vị không xác định.";
-        }
-        console.warn("Lỗi định vị:", errorMsg);
-      },
-      { 
-        enableHighAccuracy: true, 
-        timeout: 30000, 
-        maximumAge: 0 
-      }
-    );
-
-    return () => navigator.geolocation.clearWatch(watchId);
-  }, []); // Chạy một lần khi mount, watchPosition sẽ tự lo phần cập nhật
-
   // Effect để lưu điểm vào localStorage mỗi khi chúng thay đổi
   useEffect(() => {
     try {
@@ -410,7 +323,7 @@ const App: React.FC = () => {
   };
 
   const handleAddNewReport = async (
-    mediaFile: File,
+    mediaFile: File | null,
     userDescription: string,
     coords: { latitude: number; longitude: number },
     aiAnalysis: AIAnalysis // Nhận kết quả phân tích đã được xác thực
@@ -419,69 +332,47 @@ const App: React.FC = () => {
     setError(null);
     
     try {
-      // Compress image first (for both online and offline)
-      const compressedMediaUrl = await compressImage(mediaFile);
-      
+      const mediaUrl = mediaFile ? await compressImage(mediaFile) : '';
       const newReport: EnvironmentalReport = {
         id: crypto.randomUUID(),
-        mediaUrl: compressedMediaUrl,
-        mediaType: mediaFile.type.startsWith('video') ? 'video' : 'image',
+        mediaUrl,
+        mediaType: mediaFile?.type.startsWith('video/') ? 'video' : 'image',
         latitude: coords.latitude,
         longitude: coords.longitude,
         userDescription,
         description: aiAnalysis.description,
-        aiAnalysis, // Sử dụng trực tiếp kết quả phân tích
+        aiAnalysis,
         status: 'Báo cáo mới',
         timestamp: new Date(),
       };
 
-      if (!isOnline) {
-        // Save to IndexedDB if offline
-        await saveOfflineReport(newReport);
-        setPendingReportsCount(prev => prev + 1);
-        addToast('Đã lưu báo cáo vào bộ nhớ tạm. Sẽ tự động gửi khi có mạng.', 'success');
-        
-        // SMS Fallback Prompt
-        const nearestAuth = findNearestAuthority(coords.latitude, coords.longitude);
-        const authName = nearestAuth ? nearestAuth.name : "Ban quản lý địa phương";
-        const authPhone = nearestAuth ? nearestAuth.phone : "1022";
-
-        if (window.confirm(`Bạn đang offline. Bạn có muốn gửi tin nhắn SMS khẩn cấp kèm tọa độ GPS đến ${authName} (${authPhone}) không?`)) {
-            const smsBody = `SOS! Su co moi truong tai: ${coords.latitude},${coords.longitude}. Mo ta: ${userDescription}`;
-            window.open(`sms:${authPhone}?body=${encodeURIComponent(smsBody)}`);
-        }
-
-      } else {
-        // Online: Send to API
-        // Check payload size for Vercel (approx 4.5MB limit)
-        const payloadSize = JSON.stringify(newReport).length;
-        if (payloadSize > 4 * 1024 * 1024) {
-          addToast('Dữ liệu quá lớn (vượt quá 4MB). Vui lòng chọn ảnh/video nhỏ hơn hoặc nén lại.', 'error');
-          setIsLoading(false);
-          return;
-        }
-
+      let sent = false;
+      if (navigator.onLine) {
         const response = await fetch('/api/reports', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(newReport),
-        });
-
-        if (!response.ok) {
-          const errorData = await response.json().catch(() => ({}));
-          const message = response.status === 413 ? 'Dữ liệu quá lớn cho máy chủ.' : (errorData.message || `Lỗi máy chủ (${response.status})`);
-          throw new Error(message);
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(newReport),
+          signal: AbortSignal.timeout(12000),
+        }).catch(() => null);
+        sent = response?.ok ?? false;
+        if (response && response.status < 500 && response.status !== 429 && !sent) {
+          const detail = await response.json().catch(() => null);
+          throw new Error(detail?.message || 'Máy chủ không chấp nhận báo cáo.');
         }
-        
-        // Tặng điểm cho báo cáo mới
-        const pointsAwarded = 10;
-        setUserPoints(prevPoints => prevPoints + pointsAwarded);
-        setLastAwardedPoints(pointsAwarded);
-        
-        addToast('Báo cáo đã được gửi thành công!', 'success');
-        fetchReports(); // Refresh list
       }
-      
+
+      if (sent) {
+        setUserPoints(points => points + 10);
+        setLastAwardedPoints(10);
+        addToast('Đã gửi báo cáo.');
+        void fetchReports(0);
+      } else {
+        await saveOfflineReport(newReport);
+        setPendingReportsCount(count => count + 1);
+        setLastAwardedPoints(0);
+        addToast('Đã lưu bản nháp trên thiết bị.', 'warning');
+      }
+
       setView('thankYou');
       setIsLoading(false);
 
@@ -534,7 +425,7 @@ const App: React.FC = () => {
     try {
       const response = await fetch('/api/external-analysis', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
         body: JSON.stringify({ reportId, data: mediaUrl }),
       });
 
@@ -562,16 +453,15 @@ const App: React.FC = () => {
     setIsChatLoading(true);
 
     try {
-      const aiResponse = await askAIAboutEnvironment(userMessage, userLocation);
+      const aiResponse = await askAIAboutEnvironment(userMessage);
       const newAiMessage: ChatMessage = {
         role: 'model',
         content: aiResponse.text,
-        groundingChunks: aiResponse.groundingChunks,
-        imageUrl: aiResponse.imageUrl,
+
       };
       setChatMessages(prev => [...prev, newAiMessage]);
     } catch (error) {
-      const errorMessage: ChatMessage = { role: 'model', content: "Xin lỗi, tôi đang gặp sự cố. Vui lòng thử lại sau." };
+      const errorMessage: ChatMessage = { role: 'model', content: error instanceof Error ? error.message : "Trợ lý tạm thời không khả dụng." };
       setChatMessages(prev => [...prev, errorMessage]);
     } finally {
       setIsChatLoading(false);
@@ -615,7 +505,7 @@ const App: React.FC = () => {
     setMapViewState({ center: [center.lat, center.lng], zoom });
   }, []);
 
-  const handleLogin = (userData: any) => {
+  const handleLogin = (userData: SessionUser) => {
     setUser(userData);
     setView('dashboard');
   };
@@ -671,7 +561,8 @@ const App: React.FC = () => {
   const renderContent = () => {
     switch(view) {
       case 'home':
-        return <HomeView 
+        return <HomeView
+                  dataState={dataState}
                   reports={reports} 
                   onNavigateToMap={() => setView('map')} 
                   onStartNewReport={() => handleStartNewReport('home')}
@@ -689,13 +580,11 @@ const App: React.FC = () => {
                   }}
                 />;
       case 'map':
-        return <MainMapView 
+        return <MapView
                   reports={reports} 
-                  userLocation={userLocation}
                   onSelectReport={handleSelectReport} 
                   onNavigateHome={() => setView('home')}
                   onStartNewReport={() => handleStartNewReport('map')}
-                  selectedReport={selectedReport}
                   initialViewState={mapViewState}
                   onViewChange={handleMapViewChange}
                 />;
@@ -706,7 +595,6 @@ const App: React.FC = () => {
                   isLoading={isLoading}
                   error={error}
                   isOnline={isOnline}
-                  initialCoords={userLocation}
                 />;
       case 'thankYou':
         return <ThankYouView
@@ -715,30 +603,27 @@ const App: React.FC = () => {
                   onNavigateToMap={() => handleNavigateFromThankYou('map')}
                 />;
       case 'environmentalMap':
-        return <EnvironmentalMapView
+        return <MapView
                   reports={reports}
                   pois={environmentalPOIs}
-                  userLocation={userLocation}
                   onNavigateHome={() => setView('home')}
                   onSelectReport={handleSelectReport}
-                  onStartReport={() => handleStartNewReport('environmentalMap')}
-                  selectedReport={selectedReport}
+                  onStartNewReport={() => handleStartNewReport('environmentalMap')}
                   initialViewState={mapViewState}
                 />;
       case 'sos':
-        return <SOSView onClose={() => setView('home')} userLocation={userLocation} />;
+        return <SOSView onClose={() => setView('home')} />;
       case 'login':
         return <LoginView onLogin={handleLogin} />;
       case 'dashboard':
         return <DashboardView 
                   user={user} 
                   reports={reports} 
-                  notifications={notifications}
-                  onMarkNotificationAsRead={handleMarkNotificationAsRead}
                   onSelectReport={handleSelectReportFromNotification}
                 />;
       default:
-        return <HomeView 
+        return <HomeView
+                  dataState={dataState}
                   reports={reports} 
                   onNavigateToMap={() => setView('map')} 
                   onStartNewReport={() => handleStartNewReport('home')}
@@ -774,7 +659,7 @@ const App: React.FC = () => {
           <div className="container mx-auto px-4 sm:px-6 lg:px-8 py-3 flex items-center justify-between">
             <div className="flex items-center space-x-3 cursor-pointer group" onClick={() => setView('home')}>
                <div className="p-2 bg-brand-600 rounded-xl shadow-lg shadow-brand-200 group-hover:scale-110 transition-transform duration-300">
-                  <LogoIcon className="w-6 h-6 text-white" />
+                  <span aria-hidden="true">🌿</span>
                </div>
               <div className="flex flex-col">
                 <h1 className="text-lg sm:text-xl font-extrabold tracking-tight text-slate-900 leading-none">
@@ -786,19 +671,19 @@ const App: React.FC = () => {
             
              <div className="flex items-center space-x-2 sm:space-x-4">
                 {/* Offline Indicator */}
-                {!isOnline && (
+                {(!isOnline || pendingReportsCount > 0) && (
                   <button 
                     onClick={() => setIsOfflineModalOpen(true)}
                     className="flex items-center space-x-1 bg-amber-100 text-amber-800 px-3 py-1.5 rounded-full text-[10px] sm:text-xs font-bold animate-pulse hover:bg-amber-200 transition-colors"
                   >
-                    <CloudIcon className="w-4 h-4" />
-                    <span className="hidden xs:inline">Ngoại tuyến ({pendingReportsCount})</span>
+                    <span aria-hidden="true">☁</span>
+                    <span>Bản nháp ({pendingReportsCount})</span>
                   </button>
                 )}
 
                 {/* Points Display */}
                 <div className="flex items-center space-x-2 bg-white border border-slate-100 text-slate-700 font-bold px-3 sm:px-4 py-1.5 rounded-full text-xs sm:text-sm shadow-sm hover:shadow-md transition-shadow">
-                    <TrophyIcon className="w-4 h-4 text-amber-500" />
+                    <span aria-hidden="true">★</span>
                     <span className="hidden xs:inline">Điểm:</span>
                     <span className="text-brand-600">{userPoints}</span>
                 </div>
@@ -858,8 +743,8 @@ const App: React.FC = () => {
           <ReportDetailModal
             report={selectedReport}
             onClose={() => handleSelectReport(null)}
-            onUpdateStatus={handleUpdateReportStatus}
-            onExternalAnalysis={handleExternalAnalysis}
+            onUpdateStatus={user && user.role !== 'citizen' ? handleUpdateReportStatus : undefined}
+            onExternalAnalysis={user && user.role !== 'citizen' ? handleExternalAnalysis : undefined}
           />
         )}
 
@@ -890,7 +775,8 @@ const App: React.FC = () => {
       <BottomNav 
         activeView={view} 
         onNavigate={setView} 
-        isLoggedIn={!!user} 
+        isLoggedIn={!!user}
+        onLogout={handleLogout}
         unreadNotificationsCount={notifications.filter(n => !n.isRead).length}
       />
 
