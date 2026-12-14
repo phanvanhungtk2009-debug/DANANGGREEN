@@ -5,9 +5,9 @@ import http from 'http';
 import path from 'path';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
-import { getDb, initDb } from './database';
-import { supabase } from './services/supabaseClient';
-import { answerEnvironmentQuestion, assistantConfigured } from './services/assistantServer';
+import { getDb, initDb } from './database.js';
+import { supabase } from './services/supabaseClient.js';
+import { answerEnvironmentQuestion, assistantConfigured } from './services/assistantServer.js';
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
 const JWT_SECRET = process.env.JWT_SECRET?.trim();
