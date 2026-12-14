@@ -1,38 +1,34 @@
-console.log('--- SERVER.TS EVALUATION START ---');
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import cors from 'cors';
 import { WebSocketServer, WebSocket } from 'ws';
 import http from 'http';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
-import db, { initDb } from './database';
-import { EnvironmentalReport } from './types';
+import { getDb, initDb } from './database';
 import { supabase } from './services/supabaseClient';
 
-import dns from 'dns';
-import { promisify } from 'util';
-
-const lookup = promisify(dns.lookup);
-
 const PORT = parseInt(process.env.PORT || "3000", 10);
-const JWT_SECRET = process.env.JWT_SECRET || 'secret-key-change-me';
+const JWT_SECRET = process.env.JWT_SECRET?.trim();
+const jwtIssuer = 'dananggreen';
+const isVercel = Boolean(process.env.VERCEL);
+function fitReportPayload<T extends { mediaUrl?: unknown }>(records: T[]): T[] {
+  let mediaBudget = 2_000_000;
+  return records.map(report => {
+    const size = typeof report.mediaUrl === 'string' ? Buffer.byteLength(report.mediaUrl) : 0;
+    if (size > mediaBudget) return { ...report, mediaUrl: '' };
+    mediaBudget -= size;
+    return report;
+  });
+}
+
+const allowedStatuses = ['Báo cáo mới', 'Đang xử lý', 'Đã xử lý'];
+const staffRoles = ['admin', 'environment_department', 'district_manager', 'ward_manager', 'department_manager'];
+type Session = { id: number; username: string; role: string; area?: string };
 
 // Global state for Supabase backoff to avoid log spam on connection errors
 let supabaseBackoffUntil = 0;
 const SUPABASE_BACKOFF_DURATION = 60000; // 1 minute backoff
-
-const checkSupabaseDns = async (url: string) => {
-  try {
-    const hostname = new URL(url).hostname;
-    await lookup(hostname);
-    return true;
-  } catch (err) {
-    return false;
-  }
-};
 
 const shouldTrySupabase = () => {
   return !!(supabase && Date.now() > supabaseBackoffUntil);
@@ -47,7 +43,7 @@ const handleSupabaseError = (error: any, method: string, url: string) => {
     const errorMessage = error.message || String(error);
     
     if (errorMessage.includes('ENOTFOUND') || errorMessage.includes('fetch failed')) {
-      console.warn(`Supabase Connection Error [${method} ${url}]: DNS lookup failed for "${process.env.VITE_SUPABASE_URL}". This usually means the URL is incorrect or the project is deleted. Backing off for 1 min.`);
+      console.warn(`Supabase Connection Error [${method} ${url}]: DNS lookup failed for "${process.env.SUPABASE_URL}". This usually means the URL is incorrect or the project is deleted. Backing off for 1 min.`);
       supabaseBackoffUntil = Date.now() + SUPABASE_BACKOFF_DURATION;
     } else {
       console.warn(`Supabase fetch failed [${method} ${url}]:`, errorMessage);
@@ -55,65 +51,93 @@ const handleSupabaseError = (error: any, method: string, url: string) => {
   }
 };
 
-console.log('Starting server.ts...');
+function limitRequests(maxRequests: number): express.RequestHandler {
+  const counts = new Map<string, number>();
+  let resetAt = Date.now() + 60_000;
 
-process.on('uncaughtException', (err) => {
-  console.error('Uncaught Exception:', err);
-});
+  return (req, res, next) => {
+    const now = Date.now();
+    if (now >= resetAt) {
+      counts.clear();
+      resetAt = now + 60_000;
+    }
+    const key = req.ip ?? req.socket.remoteAddress ?? 'unknown';
+    const count = counts.get(key) || 0;
+    if (count >= maxRequests || (!count && counts.size >= 10_000)) {
+      res.setHeader('Retry-After', String(Math.ceil((resetAt - now) / 1000)));
+      res.status(429).json({ message: 'Bạn gửi quá nhiều yêu cầu. Vui lòng thử lại sau.' });
+      return;
+    }
+    counts.set(key, count + 1);
+    next();
+  };
+}
 
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('Unhandled Rejection at:', promise, 'reason:', reason);
-});
+const requireSession: express.RequestHandler = (req, res, next) => {
+  if (!JWT_SECRET || JWT_SECRET.length < 32) {
+    res.status(503).json({ message: 'Máy chủ chưa cấu hình xác thực.' });
+    return;
+  }
+  try {
+    const token = req.get('authorization')?.match(/^Bearer (\S+)$/i)?.[1];
+    const session = token && jwt.verify(token, JWT_SECRET, { issuer: jwtIssuer, algorithms: ['HS256'] });
+    if (typeof session !== 'object' || !Number.isSafeInteger(session.id) || typeof session.username !== 'string') {
+      res.status(401).json({ message: 'Phiên đăng nhập không hợp lệ.' });
+      return;
+    }
+    res.locals.session = session as Session;
+    next();
+  } catch {
+    res.status(401).json({ message: 'Phiên đăng nhập không hợp lệ.' });
+  }
+};
+
+async function requireStaff(_req: express.Request, res: express.Response, next: express.NextFunction) {
+  const session = res.locals.session as Session;
+  const result = supabase
+    ? await supabase.from('users').select('id, username, role, area, status')
+      .eq('id', session.id).eq('username', session.username).maybeSingle()
+    : { data: getDb().prepare('SELECT id, username, role, area, status FROM users WHERE id = ? AND username = ?')
+        .get(session.id, session.username) as (Session & { status: string }) | undefined, error: null };
+  if (result.error) return res.status(503).json({ message: 'Không thể xác minh quyền lúc này.' });
+  if (!result.data || result.data.status !== 'active' || !staffRoles.includes(result.data.role)) {
+    return res.status(403).json({ message: 'Tài khoản không có quyền xử lý báo cáo.' });
+  }
+  res.locals.staff = result.data;
+  next();
+}
+
+const requireAdministrator: express.RequestHandler = (_req, res, next) => {
+  const staff = res.locals.staff as Session;
+  if (!['admin', 'environment_department'].includes(staff.role)) {
+    res.status(403).json({ message: 'Cần quyền quản trị.' });
+    return;
+  }
+  next();
+};
 
 async function startServer() {
   console.log('Initializing startServer()...');
   const app = express();
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server });
+  const wss = isVercel ? null : new WebSocketServer({ server });
 
-  // Initialize Database
-  try {
-    console.log('Initializing Database...');
-    initDb();
-    console.log('Database initialized.');
-    
-    if (process.env.VITE_SUPABASE_URL) {
-      const url = process.env.VITE_SUPABASE_URL;
-      console.log(`[CONFIG] Supabase URL: ${url}`);
-      console.log(`[CONFIG] Supabase Key: ${process.env.VITE_SUPABASE_ANON_KEY ? 'Present' : 'Missing'}`);
-      
-      if (!url.startsWith('https://')) {
-        console.warn('CRITICAL: Supabase URL MUST start with https://');
-      }
-      if (!url.includes('.supabase.co')) {
-        console.warn('CRITICAL: Supabase URL MUST end with .supabase.co');
-      }
-      if (url.includes('fpgvshoxoxnebouesuct')) {
-        console.log('[CONFIG] Using project fpgvshoxoxnebouesuct.');
-      }
+  if (!supabase && !isVercel) initDb();
 
-      // Pre-flight DNS check
-      checkSupabaseDns(url).then(isValid => {
-        if (!isValid) {
-          console.warn(`CRITICAL: Supabase DNS lookup failed for ${url}. Backing off for 1 min.`);
-          supabaseBackoffUntil = Date.now() + SUPABASE_BACKOFF_DURATION;
-        } else {
-          console.log('Supabase DNS lookup successful.');
-        }
-      });
-    } else {
-      console.log('Supabase URL not configured.');
+  app.disable('x-powered-by');
+  if (isVercel) app.set('trust proxy', 1);
+  if (process.env.ALLOWED_ORIGIN) app.use(cors({ origin: process.env.ALLOWED_ORIGIN }));
+  app.use('/api', (_req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
+  app.use('/api', express.json({ limit: '4mb' }));
+  app.use('/api', (req, res, next) => {
+    if (isVercel && !supabase && req.path !== '/health') {
+      return res.status(503).json({ message: 'Chưa cấu hình Supabase cho máy chủ.' });
     }
-  } catch (err) {
-    console.error('Failed to initialize database:', err);
-    process.exit(1);
-  }
-
-  app.use(cors({
-    origin: process.env.ALLOWED_ORIGIN || '*',
-    credentials: true,
-  }));
-  app.use(express.json({ limit: '100mb' })); // Increase limit for base64 images and videos
+    next();
+  });
 
   // Performance Logging Middleware
   app.use((req, res, next) => {
@@ -126,13 +150,13 @@ async function startServer() {
   });
 
   // WebSocket handling
-  wss.on('connection', (ws) => {
+  wss?.on('connection', (ws) => {
     console.log('Client connected to WebSocket');
     ws.on('close', () => console.log('Client disconnected'));
   });
 
   const broadcast = (data: any) => {
-    wss.clients.forEach((client) => {
+    wss?.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
         client.send(JSON.stringify(data));
       }
@@ -165,7 +189,7 @@ async function startServer() {
 
       // Fallback to SQLite if no authorities found or Supabase failed
       if (authorities.length === 0) {
-        authorities = db.prepare(`
+        authorities = getDb().prepare(`
           SELECT id, username, email, phone FROM users 
           WHERE role NOT IN ('citizen') 
           AND (area = ? OR area = 'All')
@@ -189,32 +213,14 @@ async function startServer() {
         }
 
         // Save to SQLite
-        try {
-          db.prepare(`
+        if (!supabase) try {
+          getDb().prepare(`
             INSERT INTO notifications (userId, reportId, message, type, isRead)
             VALUES (?, ?, ?, ?, 0)
           `).run(auth.id, reportId, message, 'new_report');
         } catch (err) {}
         
-        // Real-time notification via WebSocket
-        broadcast({ 
-          type: 'NEW_NOTIFICATION', 
-          userId: auth.id, 
-          notification: {
-            reportId,
-            message,
-            type: 'new_report',
-            timestamp: new Date().toISOString()
-          }
-        });
 
-        // Simulate external notification (Email/SMS)
-        if (auth.email) {
-          console.log(`[SIMULATED EMAIL] To: ${auth.email} | Subject: Sự cố môi trường mới | Body: ${message}`);
-        }
-        if (auth.phone) {
-          console.log(`[SIMULATED SMS] To: ${auth.phone} | Body: ${message}`);
-        }
       }
     } catch (error) {
       console.error('Error creating notifications:', error);
@@ -224,7 +230,7 @@ async function startServer() {
   // --- API Routes ---
   
   // Supabase Reset Backoff
-  app.post('/api/supabase/reset-backoff', (req, res) => {
+  app.post('/api/supabase/reset-backoff', requireSession, requireStaff, requireAdministrator, (_req, res) => {
     supabaseBackoffUntil = 0;
     console.log('Supabase backoff reset by user.');
     res.json({ message: 'Supabase backoff reset' });
@@ -234,7 +240,7 @@ async function startServer() {
   app.get('/api/health', async (req, res) => {
     const status: any = {
       server: 'ok',
-      sqlite: 'connected',
+      sqlite: supabase || isVercel ? 'disabled' : 'connected',
       supabase: 'not_configured'
     };
 
@@ -242,17 +248,17 @@ async function startServer() {
       if (Date.now() < supabaseBackoffUntil) {
         status.supabase = 'backing_off';
         status.supabaseError = 'DNS lookup failed recently. Backing off to prevent log spam.';
-        status.supabaseAdvice = 'Lỗi kết nối DNS. Vui lòng kiểm tra lại VITE_SUPABASE_URL trong phần Settings và nhấn "Thử lại".';
+        status.supabaseAdvice = 'Lỗi kết nối DNS. Vui lòng kiểm tra lại SUPABASE_URL trong phần Settings và nhấn "Thử lại".';
       } else {
         try {
           const { error } = await supabase.from('reports').select('id').limit(1);
           if (error) {
             status.supabase = 'error';
-            status.supabaseError = error.message;
+            status.supabaseError = 'Database query failed.';
             if (error.message.includes('Could not find the table')) {
               status.supabaseAdvice = 'Bạn cần chạy lệnh SQL để tạo bảng "reports" trên Supabase.';
             } else if (error.message.includes('ENOTFOUND') || error.message.includes('fetch failed')) {
-              status.supabaseAdvice = 'Lỗi kết nối DNS. Vui lòng kiểm tra lại VITE_SUPABASE_URL trong phần Settings.';
+              status.supabaseAdvice = 'Lỗi kết nối DNS. Vui lòng kiểm tra lại SUPABASE_URL trong phần Settings.';
               supabaseBackoffUntil = Date.now() + SUPABASE_BACKOFF_DURATION;
             }
           } else {
@@ -261,7 +267,7 @@ async function startServer() {
         } catch (err: any) {
           status.supabase = 'exception';
           const errMsg = err.message || String(err);
-          status.supabaseError = errMsg;
+          status.supabaseError = 'Database unavailable.';
           if (errMsg.includes('ENOTFOUND')) {
             status.supabaseAdvice = 'Không tìm thấy địa chỉ máy chủ Supabase (DNS Error). Kiểm tra lại URL.';
             supabaseBackoffUntil = Date.now() + SUPABASE_BACKOFF_DURATION;
@@ -274,12 +280,15 @@ async function startServer() {
   });
 
   // Auth Login
-  app.post('/api/auth/login', async (req, res) => {
+  const limitAuth = limitRequests(20);
+  app.post('/api/auth/login', limitAuth, async (req, res) => {
     try {
       const { username, password } = req.body;
-      console.log(`Login attempt for username: ${username}`);
+      if (!JWT_SECRET || JWT_SECRET.length < 32) {
+        return res.status(503).json({ message: 'Máy chủ chưa cấu hình xác thực.' });
+      }
       
-      if (!username || !password) {
+      if (typeof username !== 'string' || !username.trim() || username.length > 128 || typeof password !== 'string' || Buffer.byteLength(password) > 72) {
         return res.status(400).json({ message: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu' });
       }
       
@@ -302,21 +311,18 @@ async function startServer() {
 
       // Fallback to SQLite
       if (!user) {
-        user = db.prepare('SELECT * FROM users WHERE username = ?').get(username) as any;
+        user = getDb().prepare('SELECT * FROM users WHERE username = ?').get(username) as any;
       }
 
       if (!user) {
-        console.log(`User not found: ${username}`);
         return res.status(401).json({ message: 'Tên đăng nhập hoặc mật khẩu không đúng' });
       }
 
-      if (!bcrypt.compareSync(password, user.password)) {
-        console.log(`Invalid password for user: ${username}`);
+      if (user.status !== 'active' || password.length < 8 || !await bcrypt.compare(password, user.password)) {
         return res.status(401).json({ message: 'Tên đăng nhập hoặc mật khẩu không đúng' });
       }
 
-      const token = jwt.sign({ id: user.id, username: user.username, role: user.role, area: user.area }, JWT_SECRET, { expiresIn: '24h' });
-      console.log(`Login successful for user: ${username}`);
+      const token = jwt.sign({ id: user.id, username: user.username, role: user.role, area: user.area }, JWT_SECRET, { expiresIn: '8h', issuer: jwtIssuer, algorithm: 'HS256' });
       res.json({ token, user: { id: user.id, username: user.username, role: user.role, area: user.area, organizationName: user.organizationName } });
     } catch (error) {
       console.error('Login error:', error);
@@ -325,14 +331,16 @@ async function startServer() {
   });
 
   // Auth Register
-  app.post('/api/auth/register', async (req, res) => {
+  app.post('/api/auth/register', limitAuth, async (req, res) => {
     try {
-      const { username, password, role, area, organizationName } = req.body;
+      const { username, password, area, organizationName } = req.body ?? {};
+      const role = 'citizen';
       
       // Validate input
-      if (!username || !password || !role) {
+      if (typeof username !== 'string' || !username.trim() || username.length > 128 ||
+          typeof password !== 'string' || Buffer.byteLength(password) > 72) {
           return res.status(400).json({ 
-              message: 'Thiếu thông tin bắt buộc: username, password, role' 
+              message: 'Thiếu thông tin bắt buộc: username, password'
           });
       }
 
@@ -342,7 +350,7 @@ async function startServer() {
           });
       }
 
-      const hashedPassword = bcrypt.hashSync(password, 10);
+      const hashedPassword = await bcrypt.hash(password, 10);
 
       // Try Supabase first
       if (supabase) {
@@ -385,12 +393,12 @@ async function startServer() {
       }
 
       // Check if user exists in SQLite
-      const existingUser = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+      const existingUser = getDb().prepare('SELECT * FROM users WHERE username = ?').get(username);
       if (existingUser) {
         return res.status(400).json({ message: 'Tên đăng nhập đã tồn tại (SQLite)' });
       }
 
-      const stmt = db.prepare(`
+      const stmt = getDb().prepare(`
         INSERT INTO users (username, password, role, area, organizationName, status)
         VALUES (?, ?, ?, ?, ?, ?)
       `);
@@ -407,10 +415,10 @@ async function startServer() {
 let supabaseTableErrorLogged = false;
 
   // Auth Bulk Register
-  app.post('/api/auth/bulk-register', async (req, res) => {
+  app.post('/api/auth/bulk-register', requireSession, requireStaff, requireAdministrator, async (req, res) => {
     try {
       const { users } = req.body;
-      if (!Array.isArray(users)) {
+      if (!Array.isArray(users) || users.length > 50) {
         return res.status(400).json({ message: 'Dữ liệu không hợp lệ. Phải là một mảng người dùng.' });
       }
 
@@ -420,12 +428,13 @@ let supabaseTableErrorLogged = false;
       for (const user of users) {
         const { username, password, role, area, organizationName } = user;
         
-        if (!username || !password || !role) {
+        if (typeof username !== 'string' || username.length > 128 || !username.trim() ||
+            typeof password !== 'string' || password.length < 8 || Buffer.byteLength(password) > 72 || role !== 'citizen') {
           results.failed++;
           continue;
         }
 
-        const hashedPassword = bcrypt.hashSync(password, 10);
+        const hashedPassword = await bcrypt.hash(password, 10);
 
         // Try Supabase first
         if (supabase) {
@@ -453,9 +462,9 @@ let supabaseTableErrorLogged = false;
 
         // Fallback to SQLite
         try {
-          const existingUser = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+          const existingUser = getDb().prepare('SELECT * FROM users WHERE username = ?').get(username);
           if (!existingUser) {
-            const stmt = db.prepare(`
+            const stmt = getDb().prepare(`
               INSERT INTO users (username, password, role, area, organizationName, status)
               VALUES (?, ?, ?, ?, ?, ?)
             `);
@@ -486,7 +495,7 @@ let supabaseTableErrorLogged = false;
           const { data, error } = await supabase
             .from('reports')
             .select('*')
-            .order('timestamp', { ascending: false });
+            .order('timestamp', { ascending: false }).limit(50);
           
           if (!error && data) {
             const parsedReports = data.map((r: any) => ({
@@ -500,7 +509,7 @@ let supabaseTableErrorLogged = false;
                 isIssuePresent: !!r.isIssuePresent
               }
             }));
-            return res.json(parsedReports);
+            return res.json(fitReportPayload(parsedReports));
           }
           
           handleSupabaseError(error, req.method, req.url);
@@ -515,7 +524,7 @@ let supabaseTableErrorLogged = false;
         }
       }
 
-      const reports = db.prepare('SELECT * FROM reports ORDER BY timestamp DESC').all();
+      const reports = getDb().prepare('SELECT * FROM reports ORDER BY timestamp DESC LIMIT 50').all();
       // Parse JSON fields if necessary or boolean conversion
       const parsedReports = reports.map((r: any) => ({
         ...r,
@@ -528,7 +537,7 @@ let supabaseTableErrorLogged = false;
           isIssuePresent: !!r.isIssuePresent
         }
       }));
-      res.json(parsedReports);
+      res.json(fitReportPayload(parsedReports));
     } catch (err) {
       console.error('Error fetching reports:', err);
       res.status(500).json({ message: 'Lỗi khi tải danh sách báo cáo' });
@@ -536,9 +545,16 @@ let supabaseTableErrorLogged = false;
   });
 
   // Create Report
-  app.post('/api/reports', async (req, res) => {
+  app.post('/api/reports', limitRequests(30), async (req, res) => {
     const report = req.body;
-    console.log(`Received report at Lat: ${report.latitude}, Lng: ${report.longitude}`);
+    if (!report || typeof report.id !== 'string' || report.id.length > 128 ||
+        !Number.isFinite(report.latitude) || Math.abs(report.latitude) > 90 ||
+        !Number.isFinite(report.longitude) || Math.abs(report.longitude) > 180 ||
+        !report.aiAnalysis || typeof report.aiAnalysis.description !== 'string' ||
+        report.aiAnalysis.description.length > 2000) {
+      return res.status(400).json({ message: 'Báo cáo hoặc tọa độ không hợp lệ.' });
+    }
+    report.status = 'Báo cáo mới';
     
     // Determine area based on lat/lng using distance-based matching
     const districtCoords: Record<string, { lat: number, lng: number }> = {
@@ -625,10 +641,7 @@ let supabaseTableErrorLogged = false;
           return res.status(201).json({ message: 'Báo cáo đã được lưu thành công (Supabase)' });
         }
         
-        const isTableNotFound = error.code === '42P01' || error.message?.includes('Could not find the table');
-        if (!isTableNotFound) {
-          console.warn('Supabase insert failed, falling back to SQLite:', error.message || error);
-        }
+        if (error.code === '23505') return res.status(200).json({ message: 'Báo cáo đã được ghi nhận.' });
       } catch (err: any) {
         if (!err.message?.includes('Could not find the table')) {
           console.error('Supabase error:', err.message || err);
@@ -636,13 +649,15 @@ let supabaseTableErrorLogged = false;
       }
     }
 
-    const stmt = db.prepare(`
+    if (supabase) return res.status(503).json({ message: 'Lưu trữ báo cáo tạm thời không khả dụng.' });
+
+    const stmt = getDb().prepare(`
       INSERT INTO reports (id, mediaUrl, mediaType, latitude, longitude, userDescription, issueType, description, priority, solution, isIssuePresent, status, timestamp, area)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
     `);
 
     try {
-      stmt.run(
+      const result = stmt.run(
         report.id,
         report.mediaUrl,
         report.mediaType,
@@ -659,6 +674,8 @@ let supabaseTableErrorLogged = false;
         area
       );
 
+      if (!result.changes) return res.status(200).json({ message: 'Báo cáo đã được ghi nhận.' });
+
       // Broadcast new report via WebSocket
       const fullReport = { ...report, area, timestamp };
       broadcast({ type: 'NEW_REPORT', report: fullReport });
@@ -672,9 +689,9 @@ let supabaseTableErrorLogged = false;
   });
 
   // Bulk Create Reports
-  app.post('/api/reports/bulk', async (req, res) => {
+  app.post('/api/reports/bulk', requireSession, requireStaff, requireAdministrator, async (req, res) => {
     const { reports } = req.body;
-    if (!Array.isArray(reports)) {
+    if (!Array.isArray(reports) || reports.length > 50) {
       return res.status(400).json({ message: 'Dữ liệu không hợp lệ. Phải là một mảng báo cáo.' });
     }
 
@@ -753,7 +770,7 @@ let supabaseTableErrorLogged = false;
 
       // Fallback to SQLite
       try {
-        const stmt = db.prepare(`
+        const stmt = getDb().prepare(`
           INSERT INTO reports (id, mediaUrl, mediaType, latitude, longitude, userDescription, issueType, description, priority, solution, isIssuePresent, status, timestamp, area)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
@@ -776,47 +793,34 @@ let supabaseTableErrorLogged = false;
   });
 
   // Update Report Status
-  app.patch('/api/reports/:id/status', async (req, res) => {
+  app.patch('/api/reports/:id/status', requireSession, requireStaff, async (req, res) => {
     const { id } = req.params;
-    const { status } = req.body;
-    
-    // Try Supabase first
+    const { status } = req.body ?? {};
+    if (!allowedStatuses.includes(status)) return res.status(400).json({ message: 'Trạng thái không hợp lệ.' });
+
+    const staff = res.locals.staff as Session;
+    const global = ['admin', 'environment_department'].includes(staff.role);
+    if (!global && (staff.role === 'ward_manager' || !staff.area || staff.area === 'All')) return res.sendStatus(403);
+
     if (supabase) {
-      try {
-        const { error } = await supabase
-          .from('reports')
-          .update({ status })
-          .eq('id', id);
-        
-        if (!error) {
-          broadcast({ type: 'REPORT_UPDATED', id, status });
-          return res.json({ message: 'Cập nhật trạng thái thành công (Supabase)' });
-        }
-        
-        const isTableNotFound = error.code === '42P01' || error.message?.includes('Could not find the table');
-        if (!isTableNotFound) {
-          console.warn('Supabase update failed, falling back to SQLite:', error.message || error);
-        }
-      } catch (err: any) {
-        if (!err.message?.includes('Could not find the table')) {
-          console.error('Supabase error during update:', err.message || err);
-        }
-      }
-    }
-
-    const stmt = db.prepare('UPDATE reports SET status = ? WHERE id = ?');
-    const result = stmt.run(status, id);
-
-    if (result.changes > 0) {
-      broadcast({ type: 'REPORT_UPDATED', id, status });
-      res.json({ message: 'Cập nhật trạng thái thành công (SQLite)' });
+      let update = supabase.from('reports').update({ status }).eq('id', id);
+      if (!global) update = update.eq('area', staff.area!);
+      const { data, error } = await update.select('id').maybeSingle();
+      if (error) return res.status(503).json({ message: 'Không thể lưu trạng thái lúc này.' });
+      if (!data) return res.sendStatus(404);
     } else {
-      res.status(404).json({ message: 'Không tìm thấy báo cáo' });
+      const result = global
+        ? getDb().prepare('UPDATE reports SET status = ? WHERE id = ?').run(status, id)
+        : getDb().prepare('UPDATE reports SET status = ? WHERE id = ? AND area = ?').run(status, id, staff.area);
+      if (!result.changes) return res.sendStatus(404);
     }
+
+    broadcast({ type: 'REPORT_UPDATED', id, status });
+    res.json({ message: 'Đã cập nhật trạng thái.' });
   });
 
   // External Model Analysis Proxy
-  app.post('/api/external-analysis', async (req, res) => {
+  app.post('/api/external-analysis', requireSession, requireStaff, async (req, res) => {
     const { reportId, data } = req.body;
     const apiUrl = process.env.EXTERNAL_MODEL_API_URL;
     const apiKey = process.env.EXTERNAL_MODEL_API_KEY;
@@ -833,6 +837,7 @@ let supabaseTableErrorLogged = false;
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${apiKey}`
         },
+        signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({ reportId, image_data: data, timestamp: new Date().toISOString() })
       });
 
@@ -841,26 +846,15 @@ let supabaseTableErrorLogged = false;
       res.json({ success: true, analysis: result });
     } catch (error: any) {
       console.error('External Model Error:', error);
-      res.status(500).json({ message: 'Lỗi khi kết nối với mô hình bên ngoài', error: error.message });
+      res.status(500).json({ message: 'Lỗi khi kết nối với mô hình bên ngoài' });
     }
   });
 
   // Get Notifications
-  app.get('/api/notifications', async (req, res) => {
+  app.get('/api/notifications', requireSession, async (req, res) => {
     try {
-      const authHeader = req.headers.authorization;
-      if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ message: 'Không có quyền truy cập' });
-      
-      const token = authHeader.split(' ')[1];
-      if (!token || token === 'null' || token === 'undefined') return res.status(401).json({ message: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn' });
-      
-      let decoded: any;
-      try {
-        decoded = jwt.verify(token, JWT_SECRET);
-      } catch (err) {
-        return res.status(401).json({ message: 'Token xác thực không hợp lệ' });
-      }
-      
+      const decoded = res.locals.session as Session;
+
       // Try Supabase first
       if (supabase) {
         try {
@@ -886,7 +880,7 @@ let supabaseTableErrorLogged = false;
         } catch (err) {}
       }
 
-      const notifications = db.prepare(`
+      const notifications = getDb().prepare(`
         SELECT n.*, r.area, r.issueType, r.priority 
         FROM notifications n
         LEFT JOIN reports r ON n.reportId = r.id
@@ -902,48 +896,34 @@ let supabaseTableErrorLogged = false;
   });
 
   // Mark Notification as Read
-  app.patch('/api/notifications/:id/read', async (req, res) => {
-    try {
-      const { id } = req.params;
-
-      // Try Supabase
-      if (supabase) {
-        try {
-          await supabase.from('notifications').update({ isRead: 1 }).eq('id', id);
-        } catch (err) {}
-      }
-
-      db.prepare('UPDATE notifications SET isRead = 1 WHERE id = ?').run(id);
-      res.json({ success: true });
-    } catch (error) {
-      res.status(500).json({ message: 'Lỗi khi cập nhật thông báo' });
+  app.patch('/api/notifications/:id/read', requireSession, async (req, res) => {
+    const { id } = req.params;
+    const session = res.locals.session as Session;
+    if (supabase) {
+      const { data, error } = await supabase.from('notifications')
+        .update({ isRead: 1 }).eq('id', id).eq('userId', session.id).select('id').maybeSingle();
+      if (error) return res.status(503).json({ message: 'Không thể cập nhật thông báo.' });
+      if (!data) return res.sendStatus(404);
+    } else {
+      const result = getDb().prepare('UPDATE notifications SET isRead = 1 WHERE id = ? AND userId = ?')
+        .run(id, session.id);
+      if (!result.changes) return res.sendStatus(404);
     }
+    res.json({ success: true });
   });
 
   // Mark All Notifications as Read
-  app.post('/api/notifications/read-all', async (req, res) => {
+  app.post('/api/notifications/read-all', requireSession, async (req, res) => {
     try {
-      const authHeader = req.headers.authorization;
-      if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ message: 'Không có quyền truy cập' });
-      
-      const token = authHeader.split(' ')[1];
-      if (!token || token === 'null' || token === 'undefined') return res.status(401).json({ message: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn' });
+      const decoded = res.locals.session as Session;
 
-      let decoded: any;
-      try {
-        decoded = jwt.verify(token, JWT_SECRET);
-      } catch (err) {
-        return res.status(401).json({ message: 'Token xác thực không hợp lệ' });
-      }
-      
       // Try Supabase
       if (supabase) {
-        try {
-          await supabase.from('notifications').update({ isRead: 1 }).eq('userId', decoded.id);
-        } catch (err) {}
+        const { error } = await supabase.from('notifications').update({ isRead: 1 }).eq('userId', decoded.id);
+        if (error) return res.status(503).json({ message: 'Không thể cập nhật thông báo.' });
+      } else {
+        getDb().prepare('UPDATE notifications SET isRead = 1 WHERE userId = ?').run(decoded.id);
       }
-
-      db.prepare('UPDATE notifications SET isRead = 1 WHERE userId = ?').run(decoded.id);
       res.json({ success: true });
     } catch (error) {
       res.status(500).json({ message: 'Lỗi khi cập nhật thông báo' });
@@ -995,11 +975,11 @@ let supabaseTableErrorLogged = false;
         }
       }
 
-      const totalReports = db.prepare('SELECT count(*) as count FROM reports').get() as any;
-      const byPriority = db.prepare('SELECT priority, count(*) as count FROM reports GROUP BY priority').all();
-      const byStatus = db.prepare('SELECT status, count(*) as count FROM reports GROUP BY status').all();
-      const byArea = db.prepare('SELECT area, count(*) as count FROM reports GROUP BY area').all();
-      const recentActivity = db.prepare('SELECT id, issueType, timestamp, status FROM reports ORDER BY timestamp DESC LIMIT 5').all();
+      const totalReports = getDb().prepare('SELECT count(*) as count FROM reports').get() as any;
+      const byPriority = getDb().prepare('SELECT priority, count(*) as count FROM reports GROUP BY priority').all();
+      const byStatus = getDb().prepare('SELECT status, count(*) as count FROM reports GROUP BY status').all();
+      const byArea = getDb().prepare('SELECT area, count(*) as count FROM reports GROUP BY area').all();
+      const recentActivity = getDb().prepare('SELECT id, issueType, timestamp, status FROM reports ORDER BY timestamp DESC LIMIT 5').all();
 
       res.json({
         total: totalReports.count,
@@ -1015,21 +995,10 @@ let supabaseTableErrorLogged = false;
   });
 
   // --- Order Management ---
-  app.post('/api/orders', async (req, res) => {
+  app.post('/api/orders', requireSession, async (req, res) => {
     try {
-      const authHeader = req.headers.authorization;
-      if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ message: 'Không có quyền truy cập' });
-      
-      const token = authHeader.split(' ')[1];
-      if (!token || token === 'null' || token === 'undefined') return res.status(401).json({ message: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn' });
+      const decoded = res.locals.session as Session;
 
-      let decoded: any;
-      try {
-        decoded = jwt.verify(token, JWT_SECRET);
-      } catch (err) {
-        return res.status(401).json({ message: 'Token xác thực không hợp lệ' });
-      }
-      
       const { productName, quantity, address, phone } = req.body;
 
       if (supabase) {
@@ -1054,7 +1023,7 @@ let supabaseTableErrorLogged = false;
 
       // Fallback or if Supabase not configured - use SQLite
       try {
-        const stmt = db.prepare(`
+        const stmt = getDb().prepare(`
           INSERT INTO orders (userId, productName, quantity, address, phone, status)
           VALUES (?, ?, ?, ?, ?, 'pending')
         `);
@@ -1070,20 +1039,9 @@ let supabaseTableErrorLogged = false;
     }
   });
 
-  app.get('/api/orders', async (req, res) => {
+  app.get('/api/orders', requireSession, async (req, res) => {
     try {
-      const authHeader = req.headers.authorization;
-      if (!authHeader || !authHeader.startsWith('Bearer ')) return res.status(401).json({ message: 'Không có quyền truy cập' });
-      
-      const token = authHeader.split(' ')[1];
-      if (!token || token === 'null' || token === 'undefined') return res.status(401).json({ message: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn' });
-
-      let decoded: any;
-      try {
-        decoded = jwt.verify(token, JWT_SECRET);
-      } catch (err) {
-        return res.status(401).json({ message: 'Token xác thực không hợp lệ' });
-      }
+      const decoded = res.locals.session as Session;
 
       if (supabase) {
         const { data, error } = await supabase
@@ -1098,7 +1056,7 @@ let supabaseTableErrorLogged = false;
       }
 
       // SQLite fallback
-      const orders = db.prepare('SELECT * FROM orders WHERE userId = ? ORDER BY created_at DESC').all(decoded.id);
+      const orders = getDb().prepare('SELECT * FROM orders WHERE userId = ? ORDER BY created_at DESC').all(decoded.id);
       res.json(orders);
     } catch (error) {
       res.status(500).json({ message: 'Lỗi khi tải đơn hàng' });
@@ -1106,15 +1064,22 @@ let supabaseTableErrorLogged = false;
   });
 
   // 404 handler for API routes
-  app.all('/api/*all', (req, res) => {
-    console.warn(`[404] API Route not found: ${req.method} ${req.url}`);
-    res.status(404).json({ message: `Không tìm thấy API: ${req.method} ${req.url}` });
+  app.use('/api', (req, res) => {
+    res.status(404).json({ message: 'Không tìm thấy API.' });
   });
 
+  const handleApiError: express.ErrorRequestHandler = (error, _req, res, next) => {
+    if (res.headersSent) return next(error);
+    const status = error.status === 400 || error.status === 413 ? error.status : 503;
+    res.status(status).json({ message: status === 413 ? 'Dữ liệu quá lớn.' : 'Không thể xử lý yêu cầu.' });
+  };
+  app.use('/api', handleApiError);
+
   // Vite middleware for development
-  if (process.env.NODE_ENV !== 'production') {
+  if (!isVercel && process.env.NODE_ENV === 'development') {
     try {
       console.log('[VITE] Starting Vite dev middleware...');
+      const { createServer: createViteServer } = await import('vite');
       const vite = await createViteServer({
         server: { middlewareMode: true },
         appType: 'spa',
@@ -1124,26 +1089,20 @@ let supabaseTableErrorLogged = false;
     } catch (viteError) {
       console.error('[VITE] Failed to start Vite middleware:', viteError);
     }
-  } else {
+  } else if (!isVercel && process.env.NODE_ENV === 'production') {
     // Serve static files in production from dist/
     const distPath = path.resolve(process.cwd(), 'dist');
     console.log(`[SERVER] Production mode: serving static files from ${distPath}`);
     app.use(express.static(distPath));
     
     // SPA fallback for production - all non-API routes serve index.html
-    app.get('*all', (req, res) => {
+    app.get('/{*all}', (req, res) => {
+      if (path.extname(req.path)) return res.sendStatus(404);
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
-  console.log(`[SERVER] Attempting to listen on port ${PORT}...`);
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[SERVER] Server running on http://0.0.0.0:${PORT}`);
-  });
-  
-  server.on('error', (err) => {
-    console.error('[SERVER] Server failed to start:', err);
-  });
+  if (!isVercel && process.env.NODE_ENV !== 'test') server.listen(PORT, '0.0.0.0');
 
   return app;
 }
