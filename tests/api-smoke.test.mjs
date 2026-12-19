@@ -20,7 +20,7 @@ test('local API registration, authorization and report persistence', async () =>
   process.env.PORT = '0';
   process.env.NODE_ENV = 'test';
 
-  const { default: handler } = await import('../api/[...path].ts');
+  const { default: handler } = await import('../api/router.ts');
   const { createServer } = await import('node:http');
   const httpServer = createServer(handler);
   try {

@@ -25,4 +25,4 @@ Tài khoản tạo qua API công khai luôn có vai trò công dân. Cấp vai t
 
 ## Cấu hình vận hành
 
-Frontend làm mới báo cáo và thông báo nghiệp vụ mỗi 30 giây khi tab hiển thị. Bản đồ tải tối đa 50 báo cáo gần đây và tải tệp Base64 khi mở chi tiết. Tệp mới tối đa 2,5 MB sau xử lý. Bản nháp nằm trong IndexedDB và được thử gửi lại khi kết nối trở lại hoặc trong lúc tab hiển thị. `api/[...path].ts` là entry point Function và `server.ts` vẫn có thể chạy độc lập khi phát triển.
+Frontend làm mới báo cáo và thông báo nghiệp vụ mỗi 30 giây khi tab hiển thị. Bản đồ tải tối đa 50 báo cáo gần đây và tải tệp Base64 khi mở chi tiết. Tệp mới tối đa 2,5 MB sau xử lý. Bản nháp nằm trong IndexedDB và được thử gửi lại khi kết nối trở lại hoặc trong lúc tab hiển thị. Vercel chuyển toàn bộ `/api/:path*` vào Function `api/router.ts` và `server.ts` vẫn có thể chạy độc lập khi phát triển.

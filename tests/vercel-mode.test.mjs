@@ -37,7 +37,7 @@ test('Vercel entry uses Supabase, rejects unavailable storage and reports readin
   process.env.DNG_PREVIEW_SUPABASE_SECRET_KEY = 'sb_secret_local_stub';
   process.env.JWT_SECRET = randomUUID();
 
-  const { default: handler } = await import('../api/[...path].ts');
+  const { default: handler } = await import('../api/router.ts');
   const api = createServer(handler);
   try {
     await listen(api);
