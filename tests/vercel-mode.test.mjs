@@ -33,8 +33,8 @@ test('Vercel entry uses Supabase, rejects unavailable storage and reports readin
   process.env.VERCEL_ENV = 'preview';
   process.env.SUPABASE_URL = 'https://unused-production.example';
   process.env.SUPABASE_SECRET_KEY = 'sb_secret_production_fixture';
-  process.env.SUPABASE_PREVIEW_URL = url(rest);
-  process.env.SUPABASE_PREVIEW_SECRET_KEY = 'sb_secret_local_stub';
+  process.env.DNG_PREVIEW_SUPABASE_URL = url(rest);
+  process.env.DNG_PREVIEW_SUPABASE_SECRET_KEY = 'sb_secret_local_stub';
   process.env.JWT_SECRET = randomUUID();
 
   const { default: handler } = await import('../api/[...path].ts');
