@@ -1,8 +1,7 @@
 import type { EnvironmentalReport } from '../types';
 
 const storeName = 'reports';
-export const attachmentLimit = 2_500_000;
-export const attachmentTypes = ['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm'];
+import { attachmentLimit, attachmentTypes } from '../reportAttachments';
 
 function openQueue(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -44,7 +43,7 @@ function readFile(file: Blob): Promise<string> {
 }
 
 export async function compressImage(file: File) {
-  if (!attachmentTypes.includes(file.type) || !file.size) throw new Error('Định dạng tệp không hỗ trợ.');
+  if (!attachmentTypes.some(type => type === file.type) || !file.size) throw new Error('Định dạng tệp không hỗ trợ.');
   if (!file.type.startsWith('image/')) {
     if (file.size > attachmentLimit) throw new Error('Video tối đa 2,5 MB.');
     return readFile(file);

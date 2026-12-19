@@ -1,10 +1,12 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import type { ChatMessage, EducationalTopic, EnvironmentalNotification, EnvironmentalReport, ToastMessage } from '../types';
 import { deleteOfflineReport, getOfflineReports } from '../services/offlineService';
 
 export interface SessionUser {
   username: string;
   role: string;
+  area?: string;
   fullName?: string;
   organizationName?: string;
 }
@@ -25,7 +27,7 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
-  return <div className="fixed inset-0 z-[70] grid place-items-center bg-slate-950/60 p-4">
+  return createPortal(<div className="fixed inset-0 z-[70] grid place-items-center bg-slate-950/60 p-4">
     <section className="bg-white rounded-2xl p-5 w-full max-w-xl max-h-[85dvh] overflow-auto" role="dialog" aria-modal="true" aria-label={title}>
       <div className="flex justify-between gap-4 items-start mb-4">
         <h2 className="text-xl font-bold">{title}</h2>
@@ -33,7 +35,7 @@ function Dialog({ title, onClose, children }: { title: string; onClose: () => vo
       </div>
       {children}
     </section>
-  </div>;
+  </div>, document.body);
 }
 
 type ReportRowsProps = { reports: EnvironmentalReport[]; onSelect: (report: EnvironmentalReport) => void };
@@ -79,8 +81,8 @@ export function HomeView({ reports, dataState, onNavigateToMap, onStartNewReport
   </div>;
 }
 
-export function ReportDetailModal({ report, onClose, onUpdateStatus, onExternalAnalysis }: {
-  report: EnvironmentalReport; onClose: () => void; onUpdateStatus?: (id: string) => Promise<void>;
+export function ReportDetailModal({ report, onClose, loadingDetails, onUpdateStatus, onExternalAnalysis }: {
+  report: EnvironmentalReport; onClose: () => void; loadingDetails?: boolean; onUpdateStatus?: (id: string) => Promise<void>;
   onExternalAnalysis?: (id: string, url: string) => Promise<unknown>;
 }) {
   const [busy, setBusy] = useState(false);
@@ -88,11 +90,13 @@ export function ReportDetailModal({ report, onClose, onUpdateStatus, onExternalA
   const allowedMedia = /^https:\/\//i.test(report.mediaUrl) || /^data:(image\/(jpeg|png|webp)|video\/(mp4|webm));base64,/.test(report.mediaUrl);
   return <Dialog title={report.aiAnalysis?.issueType || 'Chi tiết báo cáo'} onClose={onClose}>
     <p className="mb-3">{report.status} · {report.area || 'Đà Nẵng'}</p>
+    {loadingDetails && <p role="status">Đang tải tệp đính kèm…</p>}
+    {report.mediaUnavailable && <p role="status">Tệp đính kèm cũ vượt giới hạn hiển thị.</p>}
     {allowedMedia && (report.mediaType === 'video'
       ? <video className="w-full max-h-80" src={report.mediaUrl} controls preload="metadata" />
       : <img className="w-full max-h-80 object-contain" src={report.mediaUrl} alt="Ảnh đính kèm báo cáo" referrerPolicy="no-referrer" />)}
     <p className="my-3 break-words">{report.userDescription || report.description}</p>
-    {onUpdateStatus && <button className="btn-primary" disabled={busy} onClick={async () => {
+    {onUpdateStatus && <button className="btn-primary" disabled={busy || loadingDetails} onClick={async () => {
       setBusy(true);
       try { await onUpdateStatus(report.id); } finally { setBusy(false); }
     }}>Chuyển trạng thái xử lý</button>}
@@ -256,7 +260,7 @@ export function NotificationCenter({ notifications, onMarkAsRead, onMarkAllAsRea
 }) {
   const [open, setOpen] = useState(false);
   return <>
-    <button className="btn-secondary" onClick={() => setOpen(true)}>Thông báo ({notifications.filter(n => !n.isRead).length})</button>
+    <button className="btn-secondary px-3 py-2 whitespace-nowrap sm:px-6 sm:py-3" onClick={() => setOpen(true)}>Thông báo ({notifications.filter(n => !n.isRead).length})</button>
     {open && <Dialog title="Thông báo" onClose={() => setOpen(false)}>
       {!notifications.length && <p>Chưa có thông báo.</p>}
       {notifications.map(n => <button className="block underline my-3 text-left" key={n.id} onClick={() => {
@@ -285,7 +289,7 @@ export function BottomNav({ onNavigate, isLoggedIn, onLogout }: {
   onNavigate: (view: 'home' | 'map' | 'form' | 'login' | 'dashboard') => void;
   isLoggedIn: boolean; onLogout: () => void; activeView: string; unreadNotificationsCount: number;
 }) {
-  return <nav aria-label="Điều hướng di động" className="fixed bottom-0 inset-x-0 z-40 bg-white border-t px-2 py-3 grid grid-flow-col auto-cols-fr text-sm md:hidden">
+  return <nav aria-label="Điều hướng di động" className="fixed bottom-0 inset-x-0 z-40 bg-white border-t px-2 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] grid grid-flow-col auto-cols-fr text-sm md:hidden">
     <button onClick={() => onNavigate('home')}>Trang chủ</button>
     <button onClick={() => onNavigate('map')}>Bản đồ</button>
     <button onClick={() => onNavigate('form')}>Báo cáo</button>
@@ -313,7 +317,7 @@ export function FloatingAIAssistant({ isOpen, onToggle, messages, isLoading, onS
   onSubmit: (content: string) => void; onClearChat: () => void;
 }) {
   const [question, setQuestion] = useState('');
-  if (!isOpen) return <button className="btn-primary fixed bottom-16 right-3 z-50 md:bottom-3" onClick={onToggle}>Trợ lý AI</button>;
+  if (!isOpen) return <button className="btn-primary fixed bottom-[calc(4rem+env(safe-area-inset-bottom))] right-3 z-50 md:bottom-3" onClick={onToggle}>Trợ lý AI</button>;
   return <Dialog title="Trợ lý AI Xanh" onClose={onToggle}>
     <p className="text-sm text-slate-700">Câu hỏi được gửi tới nhà cung cấp AI. Tránh nhập dữ liệu cá nhân.</p>
     <div className="max-h-60 overflow-auto space-y-2 py-3" aria-live="polite">

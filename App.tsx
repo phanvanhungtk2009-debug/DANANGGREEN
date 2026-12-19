@@ -78,6 +78,11 @@ const App: React.FC = () => {
   const [view, setView] = useState<'home' | 'map' | 'form' | 'thankYou' | 'environmentalMap' | 'sos' | 'login' | 'dashboard'>('home');
   const [previousView, setPreviousView] = useState<'home' | 'map' | 'environmentalMap'>('home');
   const [selectedReport, setSelectedReport] = useState<EnvironmentalReport | null>(null);
+  const [loadingReportDetails, setLoadingReportDetails] = useState(false);
+  const [mapFocus, setMapFocus] = useState<[number, number] | null>(null);
+  const [focusedReport, setFocusedReport] = useState<EnvironmentalReport | null>(null);
+  const detailRequest = useRef<AbortController | null>(null);
+  const pendingCount = useRef(0);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [userPoints, setUserPoints] = useState<number>(0);
@@ -114,6 +119,7 @@ const App: React.FC = () => {
   // Offline Mode State
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
   const [pendingReportsCount, setPendingReportsCount] = useState<number>(0);
+  useEffect(() => { pendingCount.current = pendingReportsCount; }, [pendingReportsCount]);
   const [isOfflineModalOpen, setIsOfflineModalOpen] = useState(false);
 
   const [isOrderFormOpen, setIsOrderFormOpen] = useState(false);
@@ -130,32 +136,46 @@ const App: React.FC = () => {
     }
   }, []);
 
-  // Fetch notifications for authorities
-  const fetchNotifications = async (retries = 3) => {
-    if (!user || user.role === 'citizen') return;
-    try {
-      const token = localStorage.getItem('token');
-      const response = await fetch('/api/notifications', {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setNotifications(data);
-      } else if (retries > 0) {
-        setTimeout(() => fetchNotifications(retries - 1), 2000);
-      }
-    } catch (error) {
-      console.error("Failed to fetch notifications:", error);
-      if (retries > 0) {
-        setTimeout(() => fetchNotifications(retries - 1), 2000);
-      }
-    }
-  };
-
   useEffect(() => {
-    if (user && user.role !== 'citizen') {
-      fetchNotifications();
-    }
+    if (!user || user.role === 'citizen') return;
+    const token = localStorage.getItem('token');
+    if (!token) return;
+
+    const controller = new AbortController();
+    let fetching = false;
+    const refresh = async () => {
+      if (fetching || !navigator.onLine || document.visibilityState !== 'visible') return;
+      fetching = true;
+      try {
+        const response = await fetch('/api/notifications', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]),
+        });
+        if (!response.ok) return;
+        const incoming: EnvironmentalNotification[] = await response.json();
+        if (!controller.signal.aborted) {
+          setNotifications(current => {
+            const readIds = new Set(current.filter(item => item.isRead).map(item => item.id));
+            return incoming.map(item => readIds.has(item.id) ? { ...item, isRead: true } : item);
+          });
+        }
+      } catch {
+        // The next refresh retries a temporarily unavailable connection.
+      } finally {
+        fetching = false;
+      }
+    };
+
+    void refresh();
+    const interval = window.setInterval(refresh, 30_000);
+    window.addEventListener('online', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      controller.abort();
+      window.clearInterval(interval);
+      window.removeEventListener('online', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
   }, [user]);
 
   // Fetch reports from API
@@ -163,7 +183,7 @@ const App: React.FC = () => {
     if (!navigator.onLine) { setDataState('error'); return; }
     try {
       console.log("Fetching reports from /api/reports...");
-      const response = await fetch('/api/reports');
+      const response = await fetch('/api/reports?summary=1', { signal: AbortSignal.timeout(12_000) });
       console.log(`Fetch reports status: ${response.status} ${response.statusText}`);
       
       const contentType = response.headers.get("content-type");
@@ -203,7 +223,9 @@ const App: React.FC = () => {
     
     if (isOnline) {
       const interval = window.setInterval(() => {
-        if (document.visibilityState === 'visible') fetchReports(0);
+        if (document.visibilityState !== 'visible') return;
+        void fetchReports(0);
+        if (pendingCount.current) void syncOfflineReports(false);
       }, 30_000);
       return () => window.clearInterval(interval);
     }
@@ -220,7 +242,7 @@ const App: React.FC = () => {
 
     const handleOffline = () => {
       setIsOnline(false);
-      addToast('Mất kết nối Internet. Chế độ Ngoại tuyến đã được kích hoạt.', 'error');
+      addToast('Mất kết nối. Bạn có thể lưu bản nháp trong trang đang mở.', 'warning');
     };
 
     window.addEventListener('online', handleOnline);
@@ -245,7 +267,7 @@ const App: React.FC = () => {
   };
 
   const isSyncingOfflineReports = useRef(false);
-  const syncOfflineReports = async () => {
+  const syncOfflineReports = async (manual = true) => {
     if (isSyncingOfflineReports.current) return;
     isSyncingOfflineReports.current = true;
     try {
@@ -259,16 +281,20 @@ const App: React.FC = () => {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(report),
+            signal: AbortSignal.timeout(12_000),
           });
           
           if (response.ok) {
             await deleteOfflineReport(report.id);
             sentCount += 1;
+          } else if (response.status === 429 || response.status >= 500) {
+            break;
           } else {
             console.error(`Failed to sync report ${report.id}: ${response.statusText}`);
           }
         } catch (err) {
           console.error(`Error syncing report ${report.id}:`, err);
+          break;
         }
       }
 
@@ -278,11 +304,11 @@ const App: React.FC = () => {
         addToast(`Đã gửi ${sentCount} báo cáo ngoại tuyến.`, 'success');
         fetchReports();
       }
-      if (remaining) addToast(`Còn ${remaining} báo cáo đang chờ gửi.`, 'warning');
+      if (remaining && manual) addToast(`Còn ${remaining} báo cáo đang chờ gửi.`, 'warning');
 
     } catch (error) {
       console.error("Sync failed:", error);
-      addToast('Đồng bộ thất bại. Vui lòng thử lại sau.', 'error');
+      if (manual) addToast('Đồng bộ thất bại. Vui lòng thử lại sau.', 'error');
     } finally {
       isSyncingOfflineReports.current = false;
     }
@@ -327,7 +353,7 @@ const App: React.FC = () => {
     mediaFile: File | null,
     userDescription: string,
     coords: { latitude: number; longitude: number },
-    aiAnalysis: AIAnalysis // Nhận kết quả phân tích đã được xác thực
+    aiAnalysis: AIAnalysis
   ) => {
     setIsLoading(true);
     setError(null);
@@ -392,13 +418,13 @@ const App: React.FC = () => {
       'Đã xử lý': 'Báo cáo mới',
     };
     
-    const currentReport = reports.find(r => r.id === reportId);
+    const currentReport = selectedReport?.id === reportId ? selectedReport : reports.find(r => r.id === reportId);
     if (!currentReport) return;
 
     const newStatus = statusCycle[currentReport.status];
 
     try {
-        const response = await fetch(`/api/reports/${reportId}/status`, {
+        const response = await fetch(`/api/reports/${encodeURIComponent(reportId)}/status`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token') || ''}` },
             body: JSON.stringify({ status: newStatus }),
@@ -412,7 +438,8 @@ const App: React.FC = () => {
                     : report
                 )
               );
-              setSelectedReport(prev => prev ? {...prev, status: newStatus} : null);
+              setSelectedReport(prev => prev?.id === reportId ? { ...prev, status: newStatus } : prev);
+              setFocusedReport(prev => prev?.id === reportId ? { ...prev, status: newStatus } : prev);
               addToast('Cập nhật trạng thái báo cáo thành công!');
         } else {
             addToast('Không thể cập nhật trạng thái. Kiểm tra quyền và thử lại.', 'error');
@@ -442,9 +469,43 @@ const App: React.FC = () => {
     }
   };
 
-  const handleSelectReport = (report: EnvironmentalReport | null) => {
-    setSelectedReport(report);
+  const openReport = async (id: string, summary?: EnvironmentalReport, focus = false) => {
+    detailRequest.current?.abort();
+    const controller = new AbortController();
+    detailRequest.current = controller;
+    setSelectedReport(summary ?? null);
+    setLoadingReportDetails(true);
+    try {
+      const response = await fetch(`/api/reports/${encodeURIComponent(id)}`, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]),
+      });
+      if (!response.ok) {
+        throw new Error(response.status === 404 ? 'Không còn tìm thấy báo cáo.' : 'Chưa tải được chi tiết báo cáo.');
+      }
+      const report: EnvironmentalReport = await response.json();
+      if (controller.signal.aborted) return;
+      report.timestamp = new Date(report.timestamp);
+      setSelectedReport(report);
+      if (focus && Number.isFinite(report.latitude) && Number.isFinite(report.longitude)) {
+        setFocusedReport(report);
+        setMapFocus([report.latitude, report.longitude]);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        addToast(error instanceof Error && error.name === 'Error' ? error.message : 'Chưa tải được chi tiết báo cáo.', 'warning');
+      }
+    } finally {
+      if (!controller.signal.aborted) setLoadingReportDetails(false);
+    }
   };
+
+  const closeReport = () => {
+    detailRequest.current?.abort();
+    setSelectedReport(null);
+    setLoadingReportDetails(false);
+  };
+
+  const handleSelectReport = (report: EnvironmentalReport) => void openReport(report.id, report);
 
   const handleChatSubmit = async (userMessage: string) => {
     if (!userMessage.trim() || isChatLoading) return;
@@ -490,8 +551,11 @@ const App: React.FC = () => {
 
   const handleSelectReportAndNavigateToMap = (report: EnvironmentalReport) => {
     setView('map');
-    // Đặt báo cáo được chọn sẽ làm cho modal xuất hiện trên chế độ xem bản đồ
-    setSelectedReport(report);
+    setFocusedReport(null);
+    if (Number.isFinite(report.latitude) && Number.isFinite(report.longitude)) {
+      setMapFocus([report.latitude, report.longitude]);
+    }
+    void openReport(report.id, report);
   };
 
   const handleSelectEducationTopic = (topic: EducationalTopic) => {
@@ -549,15 +613,13 @@ const App: React.FC = () => {
   };
 
   const handleSelectReportFromNotification = (reportId: string) => {
-    const report = reports.find(r => r.id === reportId);
-    if (report) {
-      setSelectedReport(report);
-      setView('map');
-    } else {
-      // If report not in current state, fetch it or just go to map
-      setView('map');
-    }
+    setView('map');
+    void openReport(reportId, reports.find(report => report.id === reportId), true);
   };
+
+  const mapReports = focusedReport && !reports.some(report => report.id === focusedReport.id)
+    ? [...reports, focusedReport]
+    : reports;
 
   const renderContent = () => {
     switch(view) {
@@ -582,12 +644,14 @@ const App: React.FC = () => {
                 />;
       case 'map':
         return <MapView
-                  reports={reports} 
+                  reports={mapReports}
                   onSelectReport={handleSelectReport} 
                   onNavigateHome={() => setView('home')}
                   onStartNewReport={() => handleStartNewReport('map')}
                   initialViewState={mapViewState}
                   onViewChange={handleMapViewChange}
+                  focus={mapFocus}
+                  onFocusHandled={() => setMapFocus(null)}
                 />;
       case 'form':
         return <ReportForm
@@ -657,7 +721,7 @@ const App: React.FC = () => {
       {/* Header - Glassmorphism style */}
       {!(view === 'map' || view === 'environmentalMap') && (
         <header className="glass-header sticky top-0 z-50 transition-all duration-300">
-          <div className="container mx-auto px-4 sm:px-6 lg:px-8 py-3 flex items-center justify-between">
+          <div className="container mx-auto px-3 sm:px-6 lg:px-8 py-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center space-x-3 cursor-pointer group" onClick={() => setView('home')}>
                <div className="p-2 bg-brand-600 rounded-xl shadow-lg shadow-brand-200 group-hover:scale-110 transition-transform duration-300">
                   <span aria-hidden="true">🌿</span>
@@ -670,7 +734,7 @@ const App: React.FC = () => {
               </div>
             </div>
             
-             <div className="flex items-center space-x-2 sm:space-x-4">
+             <div className="flex flex-wrap items-center gap-2 sm:gap-4">
                 {/* Offline Indicator */}
                 {(!isOnline || pendingReportsCount > 0) && (
                   <button 
@@ -691,7 +755,7 @@ const App: React.FC = () => {
 
                 {/* Notifications - Mobile & Desktop */}
                 {user && user.role !== 'citizen' && (
-                  <div className="flex items-center ml-2">
+                  <div className="flex items-center">
                     <NotificationCenter 
                       notifications={notifications}
                       onMarkAsRead={handleMarkNotificationAsRead}
@@ -737,14 +801,19 @@ const App: React.FC = () => {
         </header>
       )}
       
-      <main className={`flex-grow relative flex flex-col ${view === 'map' || view === 'environmentalMap' ? 'h-[100dvh]' : ''} pb-20 md:pb-0`}>
+      <main className="flex-grow relative flex flex-col pb-[calc(5rem+env(safe-area-inset-bottom))] md:pb-0">
          {renderContent()}
+        {loadingReportDetails && !selectedReport && <p role="status" className="px-4">Đang tải báo cáo…</p>}
         
         {selectedReport && (
           <ReportDetailModal
             report={selectedReport}
-            onClose={() => handleSelectReport(null)}
-            onUpdateStatus={user && user.role !== 'citizen' ? handleUpdateReportStatus : undefined}
+            onClose={closeReport}
+            loadingDetails={loadingReportDetails}
+            onUpdateStatus={user && (['admin', 'environment_department'].includes(user.role) ||
+              (['district_manager', 'department_manager'].includes(user.role) &&
+                user.area && user.area !== 'All' && user.area === selectedReport.area))
+              ? handleUpdateReportStatus : undefined}
             onExternalAnalysis={user && user.role !== 'citizen' ? handleExternalAnalysis : undefined}
           />
         )}

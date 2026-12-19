@@ -8,6 +8,7 @@ import bcrypt from 'bcryptjs';
 import { getDb, initDb } from './database.js';
 import { supabase } from './services/supabaseClient.js';
 import { answerEnvironmentQuestion, assistantConfigured } from './services/assistantServer.js';
+import { attachmentLimit, attachmentTypes } from './reportAttachments.js';
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
 const JWT_SECRET = process.env.JWT_SECRET?.trim();
@@ -26,6 +27,152 @@ function fitReportPayload<T extends { mediaUrl?: unknown }>(records: T[]): T[] {
 const allowedStatuses = ['Báo cáo mới', 'Đang xử lý', 'Đã xử lý'];
 const staffRoles = ['admin', 'environment_department', 'district_manager', 'ward_manager', 'department_manager'];
 type Session = { id: number; username: string; role: string; area?: string };
+
+const reportColumns = 'id,mediaType,latitude,longitude,userDescription,issueType,description,priority,solution,isIssuePresent,status,timestamp,area';
+
+function formatReport(row: any) {
+  const isIssuePresent = Boolean(row.isIssuePresent);
+  return {
+    ...row,
+    mediaUrl: row.mediaUrl ?? '',
+    isIssuePresent,
+    aiAnalysis: {
+      issueType: row.issueType, description: row.description, priority: row.priority,
+      solution: row.solution, isIssuePresent,
+    },
+  };
+}
+
+const districtCoords: Record<string, { lat: number, lng: number }> = {
+  // Đà Nẵng
+  'Hải Châu': { lat: 16.0474, lng: 108.2197 },
+  'Thanh Khê': { lat: 16.0614, lng: 108.1801 },
+  'Sơn Trà': { lat: 16.0911, lng: 108.2616 },
+  'Ngũ Hành Sơn': { lat: 16.0025, lng: 108.2492 },
+  'Liên Chiểu': { lat: 16.0592, lng: 108.1384 },
+  'Cẩm Lệ': { lat: 15.9988, lng: 108.1916 },
+  'Hòa Vang': { lat: 15.9867, lng: 108.0671 },
+  // Quảng Nam
+  'Tam Kỳ': { lat: 15.5647, lng: 108.4811 },
+  'Hội An': { lat: 15.8801, lng: 108.3380 },
+  'Điện Bàn': { lat: 15.8912, lng: 108.2415 },
+  'Đại Lộc': { lat: 15.8854, lng: 108.0054 },
+  'Duy Xuyên': { lat: 15.8197, lng: 108.2492 },
+  'Thăng Bình': { lat: 15.7412, lng: 108.3715 },
+  'Quế Sơn': { lat: 15.6812, lng: 108.1512 },
+  'Núi Thành': { lat: 15.4212, lng: 108.6512 },
+  'Phú Ninh': { lat: 15.5112, lng: 108.4512 },
+  'Tiên Phước': { lat: 15.4812, lng: 108.3112 },
+  'Bắc Trà My': { lat: 15.28, lng: 108.23 },
+  'Nam Trà My': { lat: 15.05, lng: 108.08 },
+  'Phước Sơn': { lat: 15.35, lng: 107.85 },
+  'Hiệp Đức': { lat: 15.55, lng: 108.05 },
+  'Nông Sơn': { lat: 15.65, lng: 107.95 },
+  'Đông Giang': { lat: 15.95, lng: 107.85 },
+  'Nam Giang': { lat: 15.65, lng: 107.65 },
+  'Tây Giang': { lat: 15.9, lng: 107.45 }
+};
+
+function resolveArea(latitude: number, longitude: number) {
+  const calculateDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => {
+    const R = 6371;
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLon = (lon2 - lon1) * Math.PI / 180;
+    const a =
+      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+      Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * c;
+  };
+
+  let area = 'Hải Châu';
+  let minDistance = Infinity;
+
+  Object.entries(districtCoords).forEach(([name, coords]) => {
+    const dist = calculateDistance(latitude, longitude, coords.lat, coords.lng);
+    if (dist < minDistance) {
+      minDistance = dist;
+      area = name;
+    }
+  });
+  return area;
+}
+
+const issueTypes = [
+  'Xả rác không đúng nơi quy định', 'Ngập lụt', 'Sạt lở đất',
+  'Cần chăm sóc cây xanh', 'Khác', 'Không có sự cố', 'Đang chờ phân tích',
+];
+const priorities = ['Cao', 'Trung bình', 'Thấp'];
+
+function parseReport(report: any, imported = false) {
+  const analysis = report?.aiAnalysis;
+  if (typeof report?.id !== 'string' || !report.id.trim() || report.id.length > 128 ||
+      !Number.isFinite(report.latitude) || Math.abs(report.latitude) > 90 ||
+      !Number.isFinite(report.longitude) || Math.abs(report.longitude) > 180 ||
+      typeof analysis?.description !== 'string' || !analysis.description.trim() ||
+      analysis.description.length > 2000 || !issueTypes.includes(analysis.issueType) ||
+      !priorities.includes(analysis.priority) || typeof analysis.solution !== 'string' ||
+      analysis.solution.length > 2000 || typeof analysis.isIssuePresent !== 'boolean' ||
+      (report.userDescription != null &&
+        (typeof report.userDescription !== 'string' || report.userDescription.length > 2000))) return null;
+
+  const mediaUrl = report.mediaUrl ?? '';
+  const mediaType = report.mediaType ?? 'image';
+  if (typeof mediaUrl !== 'string' || !['image', 'video'].includes(mediaType)) return null;
+  if (mediaUrl && !(imported && mediaUrl.length <= 2048 && /^https:\/\//i.test(mediaUrl))) {
+    const comma = mediaUrl.indexOf(',');
+    const mime = mediaUrl.slice(5, comma - ';base64'.length);
+    const encoded = mediaUrl.slice(comma + 1);
+    if (!attachmentTypes.some(type => type === mime) || !mime.startsWith(mediaType + '/') ||
+        !mediaUrl.startsWith(`data:${mime};base64,`) ||
+        !encoded || encoded.length % 4 !== 0 || encoded.length > 4 * Math.ceil(attachmentLimit / 3) ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) ||
+        Buffer.from(encoded, 'base64').byteLength > attachmentLimit) return null;
+  }
+
+  const timestamp = imported && report.timestamp ? new Date(report.timestamp) : new Date();
+  const status = imported && report.status ? report.status : allowedStatuses[0];
+  if (!Number.isFinite(timestamp.getTime()) || !allowedStatuses.includes(status)) return null;
+
+  return {
+    id: report.id, mediaUrl, mediaType, latitude: report.latitude, longitude: report.longitude,
+    userDescription: report.userDescription ?? '', issueType: analysis.issueType,
+    description: analysis.description, priority: analysis.priority, solution: analysis.solution,
+    isIssuePresent: analysis.isIssuePresent ? 1 : 0, status, timestamp: timestamp.toISOString(),
+    area: resolveArea(report.latitude, report.longitude),
+  };
+}
+
+async function persistReport(report: NonNullable<ReturnType<typeof parseReport>>) {
+  if (supabase) {
+    const { data, error } = await supabase.rpc('create_report_with_notifications', { report });
+    if (error || typeof data !== 'boolean') {
+      console.warn('Report RPC failed:', error?.code ?? 'unexpected response');
+      throw new Error('Không thể lưu báo cáo.');
+    }
+    return data;
+  }
+  const db = getDb();
+  return db.transaction(() => {
+    const result = db.prepare(`
+      INSERT INTO reports (${reportColumns},mediaUrl)
+      VALUES (@id,@mediaType,@latitude,@longitude,@userDescription,@issueType,@description,@priority,
+        @solution,@isIssuePresent,@status,@timestamp,@area,@mediaUrl)
+      ON CONFLICT(id) DO NOTHING
+    `).run(report);
+    if (!result.changes) return false;
+    const message = `Báo cáo mới: ${report.issueType} tại ${report.area}. Mức độ ưu tiên: ${report.priority}.`;
+    db.prepare(`
+      INSERT INTO notifications (userId, reportId, message, type)
+      SELECT id, @reportId, @message, 'new_report' FROM users
+      WHERE status = 'active' AND (role IN ('admin', 'environment_department') OR
+        (role IN ('district_manager', 'department_manager') AND area = @area))
+    `).run({ reportId: report.id, area: report.area, message });
+    return true;
+  })();
+}
+
 
 // Global state for Supabase backoff to avoid log spam on connection errors
 let supabaseBackoffUntil = 0;
@@ -164,70 +311,6 @@ async function startServer() {
     });
   };
 
-  // Helper: Create notifications for authorities
-  const createNotificationsForReport = async (report: any) => {
-    try {
-      const { id: reportId, area, aiAnalysis, priority } = report;
-      const issueType = aiAnalysis?.issueType || report.issueType;
-      const reportPriority = aiAnalysis?.priority || report.priority;
-
-      let authorities: any[] = [];
-
-      // Try Supabase first
-      if (supabase) {
-        try {
-          const { data, error } = await supabase
-            .from('users')
-            .select('id, username, email, phone')
-            .neq('role', 'citizen')
-            .or(`area.eq.${area},area.eq.All`);
-          
-          if (!error && data) {
-            authorities = data;
-          }
-        } catch (err) {}
-      }
-
-      // Fallback to SQLite if no authorities found or Supabase failed
-      if (authorities.length === 0) {
-        authorities = getDb().prepare(`
-          SELECT id, username, email, phone FROM users 
-          WHERE role NOT IN ('citizen') 
-          AND (area = ? OR area = 'All')
-        `).all(area) as any[];
-      }
-
-      const message = `Báo cáo mới: ${issueType} tại ${area}. Mức độ ưu tiên: ${reportPriority}.`;
-
-      for (const auth of authorities) {
-        // Save to Supabase if possible
-        if (supabase) {
-          try {
-            await supabase.from('notifications').insert([{
-              userId: auth.id,
-              reportId,
-              message,
-              type: 'new_report',
-              isRead: 0
-            }]);
-          } catch (err) {}
-        }
-
-        // Save to SQLite
-        if (!supabase) try {
-          getDb().prepare(`
-            INSERT INTO notifications (userId, reportId, message, type, isRead)
-            VALUES (?, ?, ?, ?, 0)
-          `).run(auth.id, reportId, message, 'new_report');
-        } catch (err) {}
-        
-
-      }
-    } catch (error) {
-      console.error('Error creating notifications:', error);
-    }
-  };
-
   // --- API Routes ---
   
   app.post('/api/assistant', limitRequests(12), async (req, res) => {
@@ -288,7 +371,9 @@ async function startServer() {
       }
     }
 
-    res.json(status);
+    const authReady = Boolean(JWT_SECRET && JWT_SECRET.length >= 32);
+    const ready = (!supabase && !isVercel) || (authReady && status.supabase === 'connected');
+    res.status(ready ? 200 : 503).json({ ...status, ready });
   });
 
   // Auth Login
@@ -497,311 +582,83 @@ let supabaseTableErrorLogged = false;
     }
   });
 
-  // Get Reports
+  // The app uses lightweight map summaries. Keep the legacy list response for existing callers.
   app.get('/api/reports', async (req, res) => {
-    console.log(`[${new Date().toISOString()}] GET /api/reports - Request received`);
-    try {
-      // Try Supabase first if configured and not in backoff
+    const summary = req.query.summary === '1';
+    const columns = summary ? reportColumns : '*';
+    if (supabase) {
       if (shouldTrySupabase()) {
-        try {
-          const { data, error } = await supabase
-            .from('reports')
-            .select('*')
-            .order('timestamp', { ascending: false }).limit(50);
-          
-          if (!error && data) {
-            const parsedReports = data.map((r: any) => ({
-              ...r,
-              isIssuePresent: !!r.isIssuePresent,
-              aiAnalysis: {
-                issueType: r.issueType,
-                description: r.description,
-                priority: r.priority,
-                solution: r.solution,
-                isIssuePresent: !!r.isIssuePresent
-              }
-            }));
-            return res.json(fitReportPayload(parsedReports));
-          }
-          
-          handleSupabaseError(error, req.method, req.url);
-        } catch (err: any) {
-          const errMsg = err.message || String(err);
-          if (errMsg.includes('ENOTFOUND')) {
-            console.warn(`Supabase Connection Error: DNS lookup failed. Backing off for 1 min.`);
-            supabaseBackoffUntil = Date.now() + SUPABASE_BACKOFF_DURATION;
-          } else {
-            console.error('Supabase unexpected error:', errMsg);
-          }
-        }
+        const { data, error } = await supabase.from('reports').select(columns)
+          .order('timestamp', { ascending: false }).order('id').limit(50);
+        if (!error) return res.json(fitReportPayload((data ?? []).map(formatReport)));
+        handleSupabaseError(error, req.method, req.path);
       }
-
-      const reports = getDb().prepare('SELECT * FROM reports ORDER BY timestamp DESC LIMIT 50').all();
-      // Parse JSON fields if necessary or boolean conversion
-      const parsedReports = reports.map((r: any) => ({
-        ...r,
-        isIssuePresent: !!r.isIssuePresent,
-        aiAnalysis: {
-          issueType: r.issueType,
-          description: r.description,
-          priority: r.priority,
-          solution: r.solution,
-          isIssuePresent: !!r.isIssuePresent
-        }
-      }));
-      res.json(fitReportPayload(parsedReports));
-    } catch (err) {
-      console.error('Error fetching reports:', err);
-      res.status(500).json({ message: 'Lỗi khi tải danh sách báo cáo' });
+      return res.status(503).json({ message: 'Danh sách báo cáo tạm thời không khả dụng.' });
     }
+
+    const records = getDb().prepare(`
+      SELECT ${columns} FROM reports ORDER BY timestamp DESC, id ASC LIMIT 50
+    `).all();
+    res.json(fitReportPayload(records.map(formatReport)));
   });
 
-  // Create Report
-  app.post('/api/reports', limitRequests(30), async (req, res) => {
-    const report = req.body;
-    if (!report || typeof report.id !== 'string' || report.id.length > 128 ||
-        !Number.isFinite(report.latitude) || Math.abs(report.latitude) > 90 ||
-        !Number.isFinite(report.longitude) || Math.abs(report.longitude) > 180 ||
-        !report.aiAnalysis || typeof report.aiAnalysis.description !== 'string' ||
-        report.aiAnalysis.description.length > 2000) {
-      return res.status(400).json({ message: 'Báo cáo hoặc tọa độ không hợp lệ.' });
-    }
-    report.status = 'Báo cáo mới';
-    
-    // Determine area based on lat/lng using distance-based matching
-    const districtCoords: Record<string, { lat: number, lng: number }> = {
-      // Đà Nẵng
-      'Hải Châu': { lat: 16.0474, lng: 108.2197 },
-      'Thanh Khê': { lat: 16.0614, lng: 108.1801 },
-      'Sơn Trà': { lat: 16.0911, lng: 108.2616 },
-      'Ngũ Hành Sơn': { lat: 16.0025, lng: 108.2492 },
-      'Liên Chiểu': { lat: 16.0592, lng: 108.1384 },
-      'Cẩm Lệ': { lat: 15.9988, lng: 108.1916 },
-      'Hòa Vang': { lat: 15.9867, lng: 108.0671 },
-      // Quảng Nam
-      'Tam Kỳ': { lat: 15.5647, lng: 108.4811 },
-      'Hội An': { lat: 15.8801, lng: 108.3380 },
-      'Điện Bàn': { lat: 15.8912, lng: 108.2415 },
-      'Đại Lộc': { lat: 15.8854, lng: 108.0054 },
-      'Duy Xuyên': { lat: 15.8197, lng: 108.2492 },
-      'Thăng Bình': { lat: 15.7412, lng: 108.3715 },
-      'Quế Sơn': { lat: 15.6812, lng: 108.1512 },
-      'Núi Thành': { lat: 15.4212, lng: 108.6512 },
-      'Phú Ninh': { lat: 15.5112, lng: 108.4512 },
-      'Tiên Phước': { lat: 15.4812, lng: 108.3112 },
-      'Bắc Trà My': { lat: 15.28, lng: 108.23 },
-      'Nam Trà My': { lat: 15.05, lng: 108.08 },
-      'Phước Sơn': { lat: 15.35, lng: 107.85 },
-      'Hiệp Đức': { lat: 15.55, lng: 108.05 },
-      'Nông Sơn': { lat: 15.65, lng: 107.95 },
-      'Đông Giang': { lat: 15.95, lng: 107.85 },
-      'Nam Giang': { lat: 15.65, lng: 107.65 },
-      'Tây Giang': { lat: 15.9, lng: 107.45 }
-    };
-
-    const calculateDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => {
-      const R = 6371;
-      const dLat = (lat2 - lat1) * Math.PI / 180;
-      const dLon = (lon2 - lon1) * Math.PI / 180;
-      const a = 
-        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-        Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * 
-        Math.sin(dLon / 2) * Math.sin(dLon / 2);
-      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-      return R * c;
-    };
-
-    let area = 'Hải Châu';
-    let minDistance = Infinity;
-
-    Object.entries(districtCoords).forEach(([name, coords]) => {
-      const dist = calculateDistance(report.latitude, report.longitude, coords.lat, coords.lng);
-      if (dist < minDistance) {
-        minDistance = dist;
-        area = name;
-      }
-    });
-
-    const timestamp = new Date().toISOString();
-
-    // Try Supabase first
+  app.get('/api/reports/:id', async (req, res) => {
+    const { id } = req.params;
+    if (id.length > 128) return res.status(400).json({ message: 'Mã báo cáo không hợp lệ.' });
+    let record;
     if (supabase) {
-      try {
-        const { error } = await supabase
-          .from('reports')
-          .insert([{
-            id: report.id,
-            mediaUrl: report.mediaUrl,
-            mediaType: report.mediaType,
-            latitude: report.latitude,
-            longitude: report.longitude,
-            userDescription: report.userDescription,
-            issueType: report.aiAnalysis.issueType,
-            description: report.aiAnalysis.description,
-            priority: report.aiAnalysis.priority,
-            solution: report.aiAnalysis.solution,
-            isIssuePresent: report.aiAnalysis.isIssuePresent ? 1 : 0,
-            status: report.status,
-            timestamp: timestamp,
-            area: area
-          }]);
-        
-        if (!error) {
-          const fullReport = { ...report, area, timestamp };
-          broadcast({ type: 'NEW_REPORT', report: fullReport });
-          await createNotificationsForReport(fullReport);
-          return res.status(201).json({ message: 'Báo cáo đã được lưu thành công (Supabase)' });
-        }
-        
-        if (error.code === '23505') return res.status(200).json({ message: 'Báo cáo đã được ghi nhận.' });
-      } catch (err: any) {
-        if (!err.message?.includes('Could not find the table')) {
-          console.error('Supabase error:', err.message || err);
-        }
-      }
+      const { data, error } = await supabase.from('reports').select('*').eq('id', id).maybeSingle();
+      if (error) return res.status(503).json({ message: 'Chi tiết báo cáo tạm thời không khả dụng.' });
+      record = data;
+    } else {
+      record = getDb().prepare('SELECT * FROM reports WHERE id = ?').get(id);
     }
+    if (!record) return res.status(404).json({ message: 'Không tìm thấy báo cáo.' });
+    const report = formatReport(record);
+    // Keep the full response inside Vercel's default payload limit, including legacy rows.
+    if (Buffer.byteLength(JSON.stringify(report)) > 4_000_000) {
+      report.mediaUrl = '';
+      report.mediaUnavailable = true;
+    }
+    res.json(report);
+  });
 
-    if (supabase) return res.status(503).json({ message: 'Lưu trữ báo cáo tạm thời không khả dụng.' });
-
-    const stmt = getDb().prepare(`
-      INSERT INTO reports (id, mediaUrl, mediaType, latitude, longitude, userDescription, issueType, description, priority, solution, isIssuePresent, status, timestamp, area)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
-    `);
+  app.post('/api/reports', limitRequests(30), async (req, res) => {
+    const report = parseReport(req.body);
+    if (!report) return res.status(400).json({ message: 'Báo cáo, tọa độ hoặc tệp đính kèm không hợp lệ.' });
 
     try {
-      const result = stmt.run(
-        report.id,
-        report.mediaUrl,
-        report.mediaType,
-        report.latitude,
-        report.longitude,
-        report.userDescription,
-        report.aiAnalysis.issueType,
-        report.aiAnalysis.description,
-        report.aiAnalysis.priority,
-        report.aiAnalysis.solution,
-        report.aiAnalysis.isIssuePresent ? 1 : 0,
-        report.status,
-        timestamp,
-        area
-      );
-
-      if (!result.changes) return res.status(200).json({ message: 'Báo cáo đã được ghi nhận.' });
-
-      // Broadcast new report via WebSocket
-      const fullReport = { ...report, area, timestamp };
-      broadcast({ type: 'NEW_REPORT', report: fullReport });
-      await createNotificationsForReport(fullReport);
-
-      res.status(201).json({ message: 'Báo cáo đã được lưu thành công (SQLite)' });
+      if (!await persistReport(report)) return res.status(200).json({ message: 'Báo cáo đã được ghi nhận.' });
+      broadcast({ type: 'NEW_REPORT', report: formatReport(report) });
+      return res.status(201).json({ message: 'Báo cáo đã được lưu.' });
     } catch (error) {
       console.error('Error saving report:', error);
-      res.status(500).json({ message: 'Failed to save report' });
+      return res.status(503).json({ message: 'Lưu trữ báo cáo tạm thời không khả dụng.' });
     }
   });
 
-  // Bulk Create Reports
   app.post('/api/reports/bulk', requireSession, requireStaff, requireAdministrator, async (req, res) => {
-    const { reports } = req.body;
+    const { reports } = req.body ?? {};
     if (!Array.isArray(reports) || reports.length > 50) {
       return res.status(400).json({ message: 'Dữ liệu không hợp lệ. Phải là một mảng báo cáo.' });
     }
 
-    console.log(`Bulk importing ${reports.length} reports...`);
-    const timestamp = new Date().toISOString();
     const results = { success: 0, failed: 0 };
-
-    // District coordinates for area matching
-    const districtCoords: Record<string, { lat: number, lng: number }> = {
-      'Hải Châu': { lat: 16.0474, lng: 108.2197 },
-      'Thanh Khê': { lat: 16.0614, lng: 108.1801 },
-      'Sơn Trà': { lat: 16.0911, lng: 108.2616 },
-      'Ngũ Hành Sơn': { lat: 16.0025, lng: 108.2492 },
-      'Liên Chiểu': { lat: 16.0592, lng: 108.1384 },
-      'Cẩm Lệ': { lat: 15.9988, lng: 108.1916 },
-      'Hòa Vang': { lat: 15.9867, lng: 108.0671 },
-      'Tam Kỳ': { lat: 15.5647, lng: 108.4811 },
-      'Hội An': { lat: 15.8801, lng: 108.3380 }
-    };
-
-    const calculateDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => {
-      const R = 6371;
-      const dLat = (lat2 - lat1) * Math.PI / 180;
-      const dLon = (lon2 - lon1) * Math.PI / 180;
-      const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-      return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    };
-
-    for (const report of reports) {
-      let area = 'Hải Châu';
-      let minDistance = Infinity;
-      Object.entries(districtCoords).forEach(([name, coords]) => {
-        const dist = calculateDistance(report.latitude, report.longitude, coords.lat, coords.lng);
-        if (dist < minDistance) {
-          minDistance = dist;
-          area = name;
-        }
-      });
-
-      const reportTimestamp = report.timestamp || timestamp;
-
-      // Try Supabase
-      if (supabase) {
-        try {
-          const { error } = await supabase.from('reports').insert([{
-            id: report.id,
-            mediaUrl: report.mediaUrl,
-            mediaType: report.mediaType,
-            latitude: report.latitude,
-            longitude: report.longitude,
-            userDescription: report.userDescription,
-            issueType: report.aiAnalysis.issueType,
-            description: report.aiAnalysis.description,
-            priority: report.aiAnalysis.priority,
-            solution: report.aiAnalysis.solution,
-            isIssuePresent: report.aiAnalysis.isIssuePresent ? 1 : 0,
-            status: report.status,
-            timestamp: reportTimestamp,
-            area: area
-          }]);
-          if (!error) {
-            results.success++;
-            await createNotificationsForReport({ ...report, area, timestamp: reportTimestamp });
-            continue;
-          }
-          const isTableNotFound = error.code === '42P01' || error.message?.includes('Could not find the table');
-          if (!isTableNotFound) {
-             console.warn('Supabase bulk insert failed:', error.message);
-          }
-        } catch (err: any) {
-          if (!err.message?.includes('Could not find the table')) {
-            console.error('Supabase bulk insert error:', err);
-          }
-        }
+    for (const input of reports) {
+      const report = parseReport(input, true);
+      if (!report) {
+        results.failed++;
+        continue;
       }
-
-      // Fallback to SQLite
       try {
-        const stmt = getDb().prepare(`
-          INSERT INTO reports (id, mediaUrl, mediaType, latitude, longitude, userDescription, issueType, description, priority, solution, isIssuePresent, status, timestamp, area)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        stmt.run(
-          report.id, report.mediaUrl, report.mediaType, report.latitude, report.longitude,
-          report.userDescription, report.aiAnalysis.issueType, report.aiAnalysis.description,
-          report.aiAnalysis.priority, report.aiAnalysis.solution, report.aiAnalysis.isIssuePresent ? 1 : 0,
-          report.status, reportTimestamp, area
-        );
+        await persistReport(report);
         results.success++;
-        await createNotificationsForReport({ ...report, area, timestamp: reportTimestamp });
-      } catch (err) {
-        console.error('SQLite bulk insert error:', err);
+      } catch {
         results.failed++;
       }
     }
-
-    broadcast({ type: 'NEW_REPORT' }); // Notify clients to refresh
-    res.json({ message: `Đã nhập thành công ${results.success} báo cáo. Thất bại: ${results.failed}`, results });
+    if (results.success) broadcast({ type: 'NEW_REPORT' });
+    res.json({ message: `Đã ghi nhận ${results.success} báo cáo. Thất bại: ${results.failed}`, results });
   });
 
   // Update Report Status
@@ -863,48 +720,25 @@ let supabaseTableErrorLogged = false;
   });
 
   // Get Notifications
-  app.get('/api/notifications', requireSession, async (req, res) => {
-    try {
-      const decoded = res.locals.session as Session;
-
-      // Try Supabase first
-      if (supabase) {
-        try {
-          const { data, error } = await supabase
-            .from('notifications')
-            .select(`
-              *,
-              reports (area, issueType, priority)
-            `)
-            .eq('userId', decoded.id)
-            .order('created_at', { ascending: false })
-            .limit(50);
-          
-          if (!error && data) {
-            const formatted = data.map((n: any) => ({
-              ...n,
-              area: n.reports?.area,
-              issueType: n.reports?.issueType,
-              priority: n.reports?.priority
-            }));
-            return res.json(formatted);
-          }
-        } catch (err) {}
-      }
-
-      const notifications = getDb().prepare(`
-        SELECT n.*, r.area, r.issueType, r.priority 
-        FROM notifications n
-        LEFT JOIN reports r ON n.reportId = r.id
-        WHERE n.userId = ?
-        ORDER BY n.created_at DESC
-        LIMIT 50
-      `).all(decoded.id);
-      
-      res.json(notifications);
-    } catch (error) {
-      res.status(500).json({ message: 'Lỗi khi tải thông báo' });
+  app.get('/api/notifications', requireSession, async (_req, res) => {
+    const session = res.locals.session as Session;
+    if (supabase) {
+      const { data, error } = await supabase.from('notifications')
+        .select('*, reports (area, issueType, priority)')
+        .eq('userId', session.id).order('created_at', { ascending: false }).order('id', { ascending: false }).limit(50);
+      if (error) return res.status(503).json({ message: 'Không thể tải thông báo lúc này.' });
+      return res.json((data ?? []).map(({ reports, ...notification }) => ({
+        ...notification,
+        area: reports?.area, issueType: reports?.issueType, priority: reports?.priority,
+      })));
     }
+
+    const notifications = getDb().prepare(`
+      SELECT n.*, r.area, r.issueType, r.priority
+      FROM notifications n LEFT JOIN reports r ON n.reportId = r.id
+      WHERE n.userId = ? ORDER BY n.created_at DESC, n.id DESC LIMIT 50
+    `).all(session.id);
+    res.json(notifications);
   });
 
   // Mark Notification as Read
@@ -981,10 +815,8 @@ let supabaseTableErrorLogged = false;
           });
         }
         
-        const isTableNotFound = error?.code === '42P01' || (error?.message && error.message.includes('Could not find the table'));
-        if (!isTableNotFound) {
-          console.warn('Supabase stats failed:', error.message || error);
-        }
+        handleSupabaseError(error, req.method, req.path);
+        return res.status(503).json({ message: 'Thống kê tạm thời không khả dụng.' });
       }
 
       const totalReports = getDb().prepare('SELECT count(*) as count FROM reports').get() as any;
