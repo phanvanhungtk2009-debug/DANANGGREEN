@@ -16,6 +16,7 @@ export interface AIAnalysis {
 export interface EnvironmentalReport {
   id: string;
   mediaUrl: string;
+  mediaUnavailable?: boolean;
   mediaType: 'image' | 'video';
   latitude: number;
   longitude: number;

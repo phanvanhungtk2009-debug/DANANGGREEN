@@ -1,4 +1,5 @@
-import { MapContainer, CircleMarker, TileLayer, Tooltip, useMapEvents } from 'react-leaflet';
+import { useEffect } from 'react';
+import { MapContainer, CircleMarker, TileLayer, Tooltip, useMap, useMapEvents } from 'react-leaflet';
 import type { LatLng } from 'leaflet';
 import type { EnvironmentalPOI, EnvironmentalReport } from '../types';
 
@@ -9,6 +10,8 @@ interface Props {
   onViewChange?: (center: LatLng, zoom: number) => void;
   onSelectReport: (report: EnvironmentalReport) => void;
   onNavigateHome: () => void;
+  focus?: [number, number] | null;
+  onFocusHandled?: () => void;
   onStartNewReport: () => void;
 }
 
@@ -17,9 +20,19 @@ function ViewEvents({ onViewChange }: Pick<Props, 'onViewChange'>) {
   return null;
 }
 
+function FocusReport({ focus, onFocusHandled }: Pick<Props, 'focus' | 'onFocusHandled'>) {
+  const map = useMap();
+  useEffect(() => {
+    if (!focus) return;
+    map.setView(focus, Math.max(14, map.getZoom()));
+    onFocusHandled?.();
+  }, [focus, map, onFocusHandled]);
+  return null;
+}
+
 const colors = { 'Báo cáo mới': '#be123c', 'Đang xử lý': '#b45309', 'Đã xử lý': '#047857' };
 
-export default function MapView({ reports, pois = [], initialViewState, onViewChange, onSelectReport, onNavigateHome, onStartNewReport }: Props) {
+export default function MapView({ reports, pois = [], initialViewState, onViewChange, onSelectReport, onNavigateHome, onStartNewReport, focus, onFocusHandled }: Props) {
   const validReports = reports.filter(r =>
     Number.isFinite(r.latitude) && Math.abs(r.latitude) <= 90 &&
     Number.isFinite(r.longitude) && Math.abs(r.longitude) <= 180);
@@ -34,6 +47,7 @@ export default function MapView({ reports, pois = [], initialViewState, onViewCh
       <MapContainer center={initialViewState.center} zoom={initialViewState.zoom} className="isolate min-h-80" style={{ height: '58dvh' }}>
         <TileLayer url="https://tile.openstreetmap.org/{z}/{x}/{y}.png" attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' />
         <ViewEvents onViewChange={onViewChange} />
+        <FocusReport focus={focus} onFocusHandled={onFocusHandled} />
         {validReports.map(report => (
           <CircleMarker key={report.id} center={[report.latitude, report.longitude]} radius={9}
             pathOptions={{ color: colors[report.status] ?? '#475569', fillOpacity: 0.8 }}

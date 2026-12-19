@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import type { AIAnalysis } from '../types';
-import { attachmentTypes } from '../services/offlineService';
+import { attachmentTypes } from '../reportAttachments';
 
 const issueTypes = ['Xả rác không đúng nơi quy định', 'Ngập lụt', 'Sạt lở đất', 'Cần chăm sóc cây xanh', 'Khác'] as const;
 
@@ -39,7 +39,7 @@ export default function ReportForm({ onSubmit, onCancel, isLoading, isOnline, er
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (isLoading) return;
-    const lat = Number(latitude), lng = Number(longitude);
+    const lat = Number(latitude.replace(',', '.')), lng = Number(longitude.replace(',', '.'));
     if (!description.trim() || !latitude.trim() || !longitude.trim() || !Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
       setLocalError('Hãy nhập mô tả và tọa độ hợp lệ.');
       return;
@@ -69,7 +69,7 @@ export default function ReportForm({ onSubmit, onCancel, isLoading, isOnline, er
         <input className="form-control" type="file" accept={attachmentTypes.join(',')} onChange={e => setFile(e.target.files?.[0] ?? null)} />
       </label>
       {(localError || error) && <p role="alert" className="text-red-700">{localError || error}</p>}
-      <div className="flex gap-3">
+      <div className="flex flex-wrap gap-3">
         <button className="btn-primary" disabled={isLoading || locating}>{isLoading ? 'Đang xử lý…' : isOnline ? 'Gửi báo cáo' : 'Lưu bản nháp'}</button>
         <button type="button" className="btn-secondary" onClick={onCancel}>Quay lại</button>
       </div>
